@@ -1,13 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
-  ChevronDown,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
   GitMerge,
   GripVertical,
-  PanelLeftClose,
   Pencil,
   Plus,
   Search,
@@ -99,6 +97,17 @@ function selectedCountInGroup(ns: TagNamespace): number {
 
 const newTagName = ref('')
 const newTagNs = ref<TagNamespace>('tag')
+const showCreator = ref(false)
+const newTagInputEl = ref<HTMLInputElement | null>(null)
+
+function toggleCreator() {
+  showCreator.value = !showCreator.value
+  if (showCreator.value) {
+    nextTick(() => {
+      newTagInputEl.value?.focus()
+    })
+  }
+}
 
 // Pointer-based within-category drag reorder state
 interface DragState {
@@ -165,6 +174,7 @@ function handleCreate() {
   }
   emit('createTag', raw)
   newTagName.value = ''
+  showCreator.value = false
 }
 
 function isSelected(t: Tag): boolean {
@@ -341,70 +351,100 @@ function confirmDelete() {
 <template>
   <aside
     ref="containerEl"
-    class="w-64 shrink-0 border-r border-ds-hairline bg-ds-sidebar flex flex-col overflow-hidden"
+    class="w-full h-full flex flex-col overflow-hidden"
   >
-    <!-- Header & Quick Create -->
-    <div class="p-3 border-b border-ds-hairline space-y-2.5">
-      <div class="flex items-center justify-between px-0.5 gap-1">
-        <span class="text-xs font-semibold text-ds-primary flex items-center gap-1.5 min-w-0">
+    <!-- Compact Docked Header & Collapsible Quick Create -->
+    <div class="px-3 pt-2.5 pb-2 border-b border-ds-hairline/80 shrink-0">
+      <div class="flex items-center justify-between gap-1">
+        <span class="text-[11px] font-semibold tracking-wide text-ds-secondary flex items-center gap-1.5 min-w-0">
           <TagIcon class="w-3.5 h-3.5 text-ds-muted shrink-0" />
           <span class="truncate">Tag 目录</span>
-          <span class="text-[11px] font-mono font-normal text-ds-muted">{{ totalTagCount }}</span>
+          <span class="text-[10px] font-mono font-normal text-ds-muted">{{ totalTagCount }}</span>
         </span>
-        <div class="flex items-center gap-1 shrink-0">
+        <div class="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
-            class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[11px] text-ds-muted hover:text-ds-primary hover:bg-ds-hover transition"
-            :title="allGroupsCollapsed ? '展开全部分类' : '收起全部分类'"
-            @click="toggleAllGroups"
+            class="p-1 rounded-md transition"
+            :class="
+              showCreator
+                ? 'bg-[var(--accent-soft)] text-ds-accent'
+                : 'text-ds-muted hover:text-ds-primary hover:bg-ds-hover'
+            "
+            title="新建 Tag"
+            @click="toggleCreator"
           >
-            <ChevronsUpDown v-if="allGroupsCollapsed" class="w-3 h-3" />
-            <ChevronsDownUp v-else class="w-3 h-3" />
-            <span>{{ allGroupsCollapsed ? '展开' : '折叠' }}</span>
+            <Plus class="w-3.5 h-3.5 transition-transform duration-200" :class="showCreator ? 'rotate-45' : ''" />
           </button>
           <button
             type="button"
             class="p-1 rounded-md text-ds-muted hover:text-ds-primary hover:bg-ds-hover transition"
-            title="收起 Tag 栏"
+            :title="allGroupsCollapsed ? '展开全部分类' : '收起全部分类'"
+            @click="toggleAllGroups"
+          >
+            <ChevronsUpDown v-if="allGroupsCollapsed" class="w-3.5 h-3.5" />
+            <ChevronsDownUp v-else class="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            class="p-1 rounded-md text-ds-muted hover:text-ds-primary hover:bg-ds-hover transition"
+            title="收起 Tag 面板"
             @click="emit('collapse')"
           >
-            <PanelLeftClose class="w-3.5 h-3.5" />
+            <X class="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
-      <div class="flex gap-1">
-        <select
-          v-model="newTagNs"
-          class="px-1.5 py-1.5 rounded-md border border-ds-subtle bg-ds-inset text-[11px] text-ds-primary focus:outline-none focus:border-ds-accent"
-        >
-          <option value="circle">社团/作者</option>
-          <option value="series">系列</option>
-          <option value="tag">标签</option>
-        </select>
-        <input
-          v-model="newTagName"
-          placeholder="新建 Tag..."
-          class="flex-1 min-w-0 px-2 py-1.5 rounded-md border border-ds-subtle bg-ds-inset text-xs text-ds-primary placeholder-ds-muted focus:outline-none focus:border-ds-accent"
-          @keydown.enter.prevent="handleCreate"
-        />
-        <button
-          class="px-2 py-1.5 rounded-md bg-ds-accent hover:bg-ds-accent-hover text-white transition shrink-0"
-          title="新建 Tag"
-          @click="handleCreate"
-        >
-          <Plus class="w-3.5 h-3.5" />
-        </button>
+      <!-- Animated Collapsible Tag Creator -->
+      <div class="ds-accordion" :class="{ 'ds-accordion-open': showCreator }">
+        <div>
+          <div class="pt-2 space-y-1.5">
+            <div class="flex gap-1">
+              <button
+                v-for="cat in TAG_CATEGORIES"
+                :key="cat.key"
+                type="button"
+                class="flex-1 py-1 rounded-md text-[10px] font-medium border transition truncate px-1"
+                :class="
+                  newTagNs === cat.key
+                    ? 'border-ds-accent/50 bg-[var(--accent-soft)] text-ds-accent'
+                    : 'border-ds-hairline text-ds-muted hover:text-ds-primary hover:bg-ds-hover'
+                "
+                @click="newTagNs = cat.key"
+              >
+                {{ cat.key === 'circle' ? '社团' : cat.shortLabel }}
+              </button>
+            </div>
+            <div class="flex gap-1">
+              <input
+                ref="newTagInputEl"
+                v-model="newTagName"
+                placeholder="输入名称回车..."
+                class="flex-1 min-w-0 px-2 py-1 rounded-md border border-ds-subtle bg-ds-inset text-xs text-ds-primary placeholder-ds-muted focus:outline-none focus:border-ds-accent"
+                @keydown.enter.prevent="handleCreate"
+                @keydown.esc.stop="showCreator = false"
+              />
+              <button
+                type="button"
+                class="px-2 py-1 rounded-md bg-ds-accent hover:bg-ds-accent-hover text-white text-[11px] font-medium transition shrink-0 disabled:opacity-40"
+                :disabled="!newTagName.trim()"
+                @click="handleCreate"
+              >
+                添加
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
-    <!-- Fixed 3 Collapsible Categories -->
-    <div class="flex-1 overflow-y-auto px-2.5 py-3 space-y-3">
+    <!-- Fixed 3 Collapsible Categories with Smooth Accordions -->
+    <div class="ds-tag-scroll flex-1 overflow-y-auto px-2 pt-2.5 pb-5 space-y-2.5">
       <section
         v-for="cat in TAG_CATEGORIES"
         :key="cat.key"
         :data-tag-group="cat.key"
-        class="space-y-1"
+        class="space-y-0.5"
       >
         <button
           type="button"
@@ -413,119 +453,126 @@ function confirmDelete() {
           @click="toggleGroup(cat.key)"
         >
           <span class="flex items-center gap-1.5 min-w-0">
-            <ChevronRight v-if="collapsedGroups[cat.key]" class="w-3 h-3 shrink-0 opacity-75" />
-            <ChevronDown v-else class="w-3 h-3 shrink-0 opacity-75" />
+            <ChevronRight
+              class="w-3 h-3 shrink-0 opacity-70 transition-transform duration-200 ease-out"
+              :class="!collapsedGroups[cat.key] ? 'rotate-90' : ''"
+            />
             <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="tagDotClass(cat.key)" />
             <span class="truncate">{{ cat.label }}</span>
           </span>
-          <span class="flex items-center gap-1.5 shrink-0">
+          <span class="flex items-center gap-1 shrink-0">
             <span
               v-if="collapsedGroups[cat.key] && selectedCountInGroup(cat.key) > 0"
               class="px-1.5 py-0.5 leading-none rounded-full bg-[var(--accent-soft)] text-ds-accent text-[10px] font-mono"
             >
-              已选 {{ selectedCountInGroup(cat.key) }}
+              {{ selectedCountInGroup(cat.key) }}
             </span>
-            <span class="font-mono text-[10px] opacity-75">{{ groupedTags[cat.key].length }}</span>
+            <span class="font-mono text-[10px] opacity-70">{{ groupedTags[cat.key].length }}</span>
           </span>
         </button>
 
-        <template v-if="!collapsedGroups[cat.key]">
-          <div
-            v-if="groupedTags[cat.key].length === 0"
-            class="px-2 py-2 text-[11px] text-ds-muted/70 rounded-md border border-dashed border-ds-hairline text-center"
-          >
-            {{ cat.emptyHint }}
-          </div>
-
-          <div v-else class="space-y-0.5">
-          <div
-            v-for="t in groupedTags[cat.key]"
-            :key="t.id"
-            :data-tag-ns="cat.key"
-            :data-tag-id="t.id"
-            class="group relative flex items-center gap-1 rounded-md text-xs transition select-none"
-            :class="[
-              isSelected(t)
-                ? 'bg-[var(--accent-soft)] text-ds-accent font-medium'
-                : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary',
-              dragState?.active && dragState.tagId === t.id ? 'opacity-40' : '',
-            ]"
-          >
-            <!-- Drop indicator line (before) -->
+        <div class="ds-accordion" :class="{ 'ds-accordion-open': !collapsedGroups[cat.key] }">
+          <div>
             <div
-              v-if="
-                dragState?.active &&
-                dropIndicator?.tagId === t.id &&
-                dropIndicator.position === 'before'
-              "
-              class="absolute -top-0.5 inset-x-1 h-0.5 rounded-full bg-ds-accent pointer-events-none z-10"
-            />
-
-            <!-- Drag Handle -->
-            <button
-              type="button"
-              class="pl-1 pr-0.5 py-1.5 text-ds-muted/50 opacity-40 group-hover:opacity-100 hover:text-ds-primary cursor-grab active:cursor-grabbing shrink-0"
-              title="在当前分类内上下拖动排序"
-              @pointerdown="onDragHandlePointerDown($event, t, cat.key)"
+              v-if="groupedTags[cat.key].length === 0"
+              class="mx-1 mt-0.5 px-2 py-1.5 text-[11px] text-ds-muted/65 rounded-md border border-dashed border-ds-hairline text-center"
             >
-              <GripVertical class="w-3 h-3" />
-            </button>
-
-            <!-- Click to filter -->
-            <button
-              type="button"
-              class="flex-1 min-w-0 py-1.5 pr-1 text-left flex items-center justify-between gap-1.5"
-              @click="emit('toggleFilter', formatTag(t))"
-            >
-              <span class="truncate">{{ t.name }}</span>
-              <span
-                class="text-[10px] font-mono shrink-0 group-hover:hidden"
-                :class="isSelected(t) ? 'text-ds-accent' : 'text-ds-muted'"
-              >
-                {{ t.count }}
-              </span>
-            </button>
-
-            <!-- Hover Actions: Rename / Merge / Delete -->
-            <div class="hidden group-hover:flex items-center pr-1 gap-0.5 shrink-0">
-              <button
-                type="button"
-                class="p-1 rounded hover:bg-ds-surface text-ds-muted hover:text-ds-primary transition"
-                title="重命名"
-                @click.stop="openRename(t)"
-              >
-                <Pencil class="w-3 h-3" />
-              </button>
-              <button
-                type="button"
-                class="p-1 rounded hover:bg-ds-surface text-ds-muted hover:text-ds-accent transition"
-                title="合并到其他标签"
-                @click.stop="openMerge(t)"
-              >
-                <GitMerge class="w-3 h-3" />
-              </button>
-              <button
-                type="button"
-                class="p-1 rounded hover:bg-rose-500/15 text-ds-muted hover:text-rose-500 transition"
-                title="删除标签"
-                @click.stop="deleteModal = t"
-              >
-                <Trash2 class="w-3 h-3" />
-              </button>
+              {{ cat.emptyHint }}
             </div>
 
-            <!-- Drop indicator line (after) -->
-            <div
-              v-if="
-                dragState?.active &&
-                dropIndicator?.tagId === t.id &&
-                dropIndicator.position === 'after'
-              "
-              class="absolute -bottom-0.5 inset-x-1 h-0.5 rounded-full bg-ds-accent pointer-events-none z-10"
-            />
+            <div v-else class="pt-0.5 space-y-0.5">
+              <div
+                v-for="t in groupedTags[cat.key]"
+                :key="t.id"
+                :data-tag-ns="cat.key"
+                :data-tag-id="t.id"
+                class="group relative flex items-center gap-0.5 rounded-md text-xs transition select-none"
+                :class="[
+                  isSelected(t)
+                    ? 'bg-[var(--accent-soft)] text-ds-accent font-medium'
+                    : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary',
+                  dragState?.active && dragState.tagId === t.id ? 'opacity-40' : '',
+                ]"
+              >
+                <!-- Drop indicator line (before) -->
+                <div
+                  v-if="
+                    dragState?.active &&
+                    dropIndicator?.tagId === t.id &&
+                    dropIndicator.position === 'before'
+                  "
+                  class="absolute -top-0.5 inset-x-1 h-0.5 rounded-full bg-ds-accent pointer-events-none z-10"
+                />
+
+                <!-- Drag Handle -->
+                <button
+                  type="button"
+                  class="pl-1 pr-0.5 py-1.5 text-ds-muted/40 opacity-0 group-hover:opacity-100 hover:text-ds-primary cursor-grab active:cursor-grabbing shrink-0 transition-opacity"
+                  title="在当前分类内上下拖动排序"
+                  @pointerdown="onDragHandlePointerDown($event, t, cat.key)"
+                >
+                  <GripVertical class="w-3 h-3" />
+                </button>
+
+                <!-- Click to filter -->
+                <button
+                  type="button"
+                  class="flex-1 min-w-0 py-1.5 pr-1.5 text-left flex items-center justify-between gap-1"
+                  :title="t.name"
+                  @click="emit('toggleFilter', formatTag(t))"
+                >
+                  <span class="truncate">{{ t.name }}</span>
+                  <span
+                    class="text-[10px] font-mono shrink-0 group-hover:opacity-0 transition-opacity"
+                    :class="isSelected(t) ? 'text-ds-accent' : 'text-ds-muted'"
+                  >
+                    {{ t.count }}
+                  </span>
+                </button>
+
+                <!-- Floating Hover Actions Pill (does not crush tag label) -->
+                <div
+                  class="pointer-events-none opacity-0 group-hover:opacity-100 group-hover:pointer-events-auto absolute right-0.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5 pl-3 pr-0.5 py-0.5 rounded-md bg-gradient-to-l from-ds-hover via-ds-hover to-transparent transition-opacity"
+                >
+                  <button
+                    type="button"
+                    class="p-1 rounded hover:bg-ds-surface text-ds-muted hover:text-ds-primary transition"
+                    title="重命名"
+                    @click.stop="openRename(t)"
+                  >
+                    <Pencil class="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    class="p-1 rounded hover:bg-ds-surface text-ds-muted hover:text-ds-accent transition"
+                    title="合并到其他标签"
+                    @click.stop="openMerge(t)"
+                  >
+                    <GitMerge class="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    class="p-1 rounded hover:bg-rose-500/15 text-ds-muted hover:text-rose-500 transition"
+                    title="删除标签"
+                    @click.stop="deleteModal = t"
+                  >
+                    <Trash2 class="w-3 h-3" />
+                  </button>
+                </div>
+
+                <!-- Drop indicator line (after) -->
+                <div
+                  v-if="
+                    dragState?.active &&
+                    dropIndicator?.tagId === t.id &&
+                    dropIndicator.position === 'after'
+                  "
+                  class="absolute -bottom-0.5 inset-x-1 h-0.5 rounded-full bg-ds-accent pointer-events-none z-10"
+                />
+              </div>
+            </div>
           </div>
         </div>
-        </template>
       </section>
     </div>
 

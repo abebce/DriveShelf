@@ -492,10 +492,10 @@ function isGameCleared(item: Item): boolean {
         </filter>
       </defs>
     </svg>
-    <!-- Left Navigation Sidebar (Tier 1: Deep Charcoal) -->
-    <nav class="w-48 shrink-0 border-r border-ds-hairline bg-ds-sidebar flex flex-col select-none">
+    <!-- Left Navigation Sidebar (Tier 1: Deep Charcoal, hosts smooth Tag Drawer below nav items) -->
+    <nav class="w-56 shrink-0 border-r border-ds-hairline bg-ds-sidebar flex flex-col select-none">
       <!-- Brand Header -->
-      <div class="px-4 py-4 flex items-center gap-2.5 border-b border-ds-hairline">
+      <div class="px-4 py-4 flex items-center gap-2.5 border-b border-ds-hairline shrink-0">
         <div
           class="w-7 h-7 rounded-lg bg-ds-surface border border-ds-subtle flex items-center justify-center text-ds-accent text-[11px] font-bold tracking-tight"
         >
@@ -510,7 +510,7 @@ function isGameCleared(item: Item): boolean {
       </div>
 
       <!-- Primary Media Tabs -->
-      <div class="p-2.5 space-y-1 flex-1 overflow-y-auto">
+      <div class="p-2.5 space-y-1 shrink-0">
         <button
           v-for="item in navItems"
           :key="item.key"
@@ -537,8 +537,30 @@ function isGameCleared(item: Item): boolean {
         </button>
       </div>
 
+      <!-- Docked Smooth Tag Drawer Slot (Fills empty space below ASMR without shifting card grid) -->
+      <div class="flex-1 min-h-0 relative overflow-hidden">
+        <div
+          class="ds-tag-drawer absolute inset-0 border-t border-ds-hairline bg-ds-sidebar flex flex-col"
+          :class="{ 'ds-tag-drawer-open': showTagPanel && store.activeNav !== 'settings' }"
+          :aria-hidden="!showTagPanel || store.activeNav === 'settings'"
+        >
+          <TagSidebar
+            :grouped-tags="store.groupedTags"
+            :all-tags="store.tags"
+            :selected-filters="store.selectedTagFilters"
+            @toggle-filter="store.toggleTagFilter"
+            @create-tag="store.createTag"
+            @rename-tag="store.renameTag"
+            @merge-tags="store.mergeTags"
+            @delete-tag="store.deleteTag"
+            @reorder-tags="store.reorderTags"
+            @collapse="setTagPanel(false)"
+          />
+        </div>
+      </div>
+
       <!-- Footer: Settings + Theme Toggle -->
-      <div class="p-2.5 border-t border-ds-hairline flex items-center gap-1.5">
+      <div class="p-2.5 border-t border-ds-hairline flex items-center gap-1.5 shrink-0">
         <button
           type="button"
           class="flex-1 flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition"
@@ -878,22 +900,8 @@ function isGameCleared(item: Item): boolean {
           </button>
         </div>
 
-        <!-- Workspace: Tag Sidebar + Content Grid/List -->
+        <!-- Workspace: Content Grid/List (Zero shift when toggling Tag drawer!) -->
         <div class="flex-1 flex min-h-0 overflow-hidden">
-          <TagSidebar
-            v-if="showTagPanel"
-            :grouped-tags="store.groupedTags"
-            :all-tags="store.tags"
-            :selected-filters="store.selectedTagFilters"
-            @toggle-filter="store.toggleTagFilter"
-            @create-tag="store.createTag"
-            @rename-tag="store.renameTag"
-            @merge-tags="store.mergeTags"
-            @delete-tag="store.deleteTag"
-            @reorder-tags="store.reorderTags"
-            @collapse="setTagPanel(false)"
-          />
-
           <div class="flex-1 flex flex-col min-w-0 overflow-hidden">
             <main class="flex-1 overflow-y-auto p-5">
               <!-- Empty State -->
