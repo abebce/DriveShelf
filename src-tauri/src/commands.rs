@@ -1127,7 +1127,59 @@ pub fn preview_title_cleanup(
         .iter()
         .filter_map(|it| {
             if mt == "comic" {
-                scanner::analyze_comic_title_cleanup(it)
+                if let Some(p) = scanner::analyze_comic_title_cleanup(it) {
+                    return Some(p);
+                }
+                // 对已有合集卡片或子卷文件夹，若本身尚无作者 Tag，则尝试从子卷名/压缩包名中提取作者 Tag
+                let has_circle = it.tags.iter().any(|t| t.namespace == "circle");
+                if !has_circle {
+                    let detected_author = if it.is_collection {
+                        db::get_collection_volumes(&conn, &state.paths, &it.id)
+                            .ok()
+                            .and_then(|vols| {
+                                vols.iter().find_map(|v| {
+                                    v.tags
+                                        .iter()
+                                        .find(|t| t.namespace == "circle")
+                                        .map(|t| t.name.clone())
+                                        .or_else(|| {
+                                            scanner::parse_comic_title_and_author(&v.title).1
+                                        })
+                                        .or_else(|| {
+                                            let stem = Path::new(&v.rel_path)
+                                                .file_stem()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or(&v.rel_path);
+                                            scanner::parse_comic_title_and_author(stem).1
+                                        })
+                                })
+                            })
+                    } else if !it.is_archive {
+                        resolve_item_abs(&state.paths, it).ok().and_then(|abs| {
+                            scanner::find_folder_comic_archives(&abs)
+                                .into_iter()
+                                .find_map(|p| {
+                                    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                                    scanner::parse_comic_title_and_author(stem).1
+                                })
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(author) = detected_author {
+                        return Some(CleanupProposal {
+                            item_id: it.id.clone(),
+                            current_title: it.title.clone(),
+                            rel_path: it.rel_path.clone(),
+                            proposed_title: it.title.clone(),
+                            proposed_review: None,
+                            existing_summary: it.summary.clone().filter(|s| !s.trim().is_empty()),
+                            proposed_circle_tag: Some(author),
+                            reason: "从分卷补全作者 Tag".to_string(),
+                        });
+                    }
+                }
+                None
             } else {
                 scanner::analyze_title_cleanup(it)
             }

@@ -1146,7 +1146,17 @@ pub fn scan_library(
             .map(|c| vec![format!("circle:{c}")])
             .unwrap_or_default();
         if lib.media_type == "comic" && auto_tags.is_empty() {
-            if let Some(author) = comic_auto_author {
+            let folder_author = comic_auto_author.or_else(|| {
+                if !is_file {
+                    find_folder_comic_archives(&abs).into_iter().find_map(|p| {
+                        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                        parse_comic_title_and_author(stem).1
+                    })
+                } else {
+                    None
+                }
+            });
+            if let Some(author) = folder_author {
                 auto_tags.push(format!("circle:{author}"));
             }
         }

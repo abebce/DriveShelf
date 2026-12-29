@@ -1639,8 +1639,12 @@ pub fn create_comic_collection(
     // 汇总子卷所有不重复标签
     let mut merged_tags: Vec<String> = Vec::new();
     let mut tag_seen = std::collections::HashSet::new();
+    let mut has_circle = false;
     for child in &children {
         for t in &child.tags {
+            if t.namespace == "circle" {
+                has_circle = true;
+            }
             let formatted = if t.namespace == "tag" {
                 t.name.clone()
             } else {
@@ -1648,6 +1652,27 @@ pub fn create_comic_collection(
             };
             if tag_seen.insert(formatted.to_lowercase()) {
                 merged_tags.push(formatted);
+            }
+        }
+    }
+    // 若子卷尚未打作者 Tag，自动从子卷标题/文件名中识别 `[作者]` 补齐到合集卡片
+    if !has_circle {
+        for child in &children {
+            let detected = crate::scanner::parse_comic_title_and_author(&child.title)
+                .1
+                .or_else(|| {
+                    let stem = std::path::Path::new(&child.rel_path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&child.rel_path);
+                    crate::scanner::parse_comic_title_and_author(stem).1
+                });
+            if let Some(author) = detected {
+                let raw = format!("circle:{author}");
+                if tag_seen.insert(raw.to_lowercase()) {
+                    merged_tags.push(raw);
+                    break;
+                }
             }
         }
     }
@@ -1926,6 +1951,36 @@ mod tests {
         assert_eq!(col.volume_count, 3);
         assert_eq!(col.file_size, 600);
         assert_eq!(col.tags.len(), 2);
+
+        // 验证子卷未打标但文件名含 [作者] 时，合并合集自动识别并补上 circle:作者 Tag
+        for (id, title, rel) in [
+            ("u1", "[坂井] Test Vol 1", "[坂井] Test Vol 1.cbz"),
+            ("u2", "[坂井] Test Vol 2", "[坂井] Test Vol 2.cbz"),
+        ] {
+            conn.execute(
+                "INSERT INTO items (id, library_id, media_type, title, rel_path, is_archive, file_size, created_at, updated_at)
+                 VALUES (?1, ?2, 'comic', ?3, ?4, 1, 50, ?5, ?5)",
+                params![id, lib.id, title, rel, now],
+            )
+            .unwrap();
+        }
+        let col_auto = create_comic_collection(
+            &conn,
+            &paths,
+            &["u1".into(), "u2".into()],
+            "Test",
+        )
+        .unwrap();
+        assert!(
+            col_auto
+                .tags
+                .iter()
+                .any(|t| t.namespace == "circle" && t.name == "坂井")
+        );
+        // 清理临时测试条目，保持下面书架数量断言准确
+        split_comic_collection(&conn, &col_auto.id).unwrap();
+        conn.execute("DELETE FROM items WHERE id IN ('u1', 'u2')", [])
+            .unwrap();
 
         // 书架查询只看到合集卡片，隐藏 3 个子卷
         let shelf = query_items(
