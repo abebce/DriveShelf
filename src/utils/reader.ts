@@ -102,6 +102,38 @@ export function parseComicProgress(raw: string | null): ComicProgress | null {
   }
 }
 
+/**
+ * 为手动合并的多卷漫画生成一个简洁的默认合集书名（去掉末尾卷号）。
+ */
+export function suggestCollectionTitle(titles: string[]): string {
+  const first = (titles[0] ?? '').trim()
+  if (!first) return '未命名合集'
+  const cleaned = first
+    .replace(/\s*(?:第\s*\d+(?:\.\d+)?\s*[卷话話册期部]|vol(?:ume)?\.?\s*\d+(?:\.\d+)?|ch(?:apter)?\.?\s*\d+(?:\.\d+)?|ep\.?\s*\d+|[\(（\[]\s*(?:vol\.?\s*)?\d+(?:\.\d+)?\s*[\)）\]]|\s+\d+(?:\.\d+)?)\s*$/i, '')
+    .replace(/[\s\-_·:：]+$/, '')
+    .trim()
+  return cleaned || first
+}
+
+/**
+ * 根据全局页码查找所属分卷索引（单卷返回 0）。
+ */
+export function findVolumeIndexForPage(
+  volumes: ReadonlyArray<{ start_page: number; page_count: number }> | undefined,
+  pageIndex: number,
+): number {
+  if (!volumes || volumes.length <= 1) return 0
+  for (let i = 0; i < volumes.length; i++) {
+    const v = volumes[i]
+    if (pageIndex >= v.start_page && pageIndex < v.start_page + v.page_count) {
+      return i
+    }
+  }
+  return pageIndex >= (volumes[volumes.length - 1]?.start_page ?? 0)
+    ? volumes.length - 1
+    : 0
+}
+
 export function parseAudioProgress(raw: string | null): AudioProgress | null {
   if (!raw) return null
   try {

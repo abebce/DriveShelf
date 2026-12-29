@@ -5,9 +5,12 @@ import {
   computeNovelPercent,
   computeSpreadIndices,
   findActiveCueIndex,
+  findVolumeIndexForPage,
   formatDuration,
+  parseComicProgress,
   parseNovelProgress,
   stepPage,
+  suggestCollectionTitle,
 } from './reader'
 
 describe('reader utils', () => {
@@ -77,5 +80,35 @@ describe('reader utils', () => {
     expect(out).toBe(
       '<p class="lead">他笑道：<span class="ds-dialogue">“你好，世界！”</span>然后转身离开。</p>',
     )
+  })
+
+  it('supports comic multi-volume progress, volume lookup, and default collection title', () => {
+    const parsed = parseComicProgress(
+      JSON.stringify({
+        page: 12,
+        total: 40,
+        volume_index: 1,
+        volume_page: 2,
+        volume_name: 'Work 2',
+      }),
+    )
+    expect(parsed?.volume_index).toBe(1)
+    expect(parsed?.volume_name).toBe('Work 2')
+
+    const vols = [
+      { start_page: 0, page_count: 10 },
+      { start_page: 10, page_count: 15 },
+      { start_page: 25, page_count: 15 },
+    ]
+    expect(findVolumeIndexForPage(vols, 0)).toBe(0)
+    expect(findVolumeIndexForPage(vols, 9)).toBe(0)
+    expect(findVolumeIndexForPage(vols, 10)).toBe(1)
+    expect(findVolumeIndexForPage(vols, 25)).toBe(2)
+
+    expect(suggestCollectionTitle(['性行為実習っ! 第1卷', '性行為実習っ! 第2卷'])).toBe(
+      '性行為実習っ!',
+    )
+    expect(suggestCollectionTitle(['Example Vol.01', 'Example Vol.02'])).toBe('Example')
+    expect(suggestCollectionTitle(['My Manga 1', 'My Manga 2'])).toBe('My Manga')
   })
 })

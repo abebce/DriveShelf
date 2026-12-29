@@ -92,6 +92,12 @@ pub struct Item {
     pub created_at: i64,
     pub updated_at: i64,
     pub missing: bool,
+    #[serde(default)]
+    pub is_collection: bool,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub volume_count: i64,
     pub tags: Vec<Tag>,
 }
 
@@ -217,11 +223,21 @@ pub struct ComicPageInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComicVolumeInfo {
+    pub index: usize,
+    pub name: String,
+    pub start_page: usize,
+    pub page_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComicManifest {
     pub item_id: String,
     pub title: String,
     pub is_archive: bool,
     pub pages: Vec<ComicPageInfo>,
+    #[serde(default)]
+    pub volumes: Vec<ComicVolumeInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

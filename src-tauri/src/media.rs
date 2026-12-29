@@ -1,6 +1,6 @@
 use crate::models::{
-    AudioManifest, AudioTrack, ComicManifest, ComicPageInfo, SubtitleCue, VideoEpisode,
-    VideoManifest,
+    AudioManifest, AudioTrack, ComicManifest, ComicPageInfo, ComicVolumeInfo, SubtitleCue,
+    VideoEpisode, VideoManifest,
 };
 use crate::portable::normalize_rel_path;
 use crate::scanner::nat_cmp;
@@ -37,12 +37,30 @@ static CN_EP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"第\s*(\d{1,3})\s*[集�
 static EP_NUM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\bEP?\.?\s*(\d{1,3})\b").unwrap());
 
 #[derive(Debug, Clone)]
+pub enum CachedVolumeSource {
+    Folder(Vec<PathBuf>),
+    Zip {
+        archive_path: PathBuf,
+        entries: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedVolume {
+    pub name: String,
+    pub start_page: usize,
+    pub page_count: usize,
+    pub source: CachedVolumeSource,
+}
+
+#[derive(Debug, Clone)]
 pub enum CachedComicSource {
     Folder(Vec<PathBuf>),
     Zip {
         archive_path: PathBuf,
         entries: Vec<String>,
     },
+    MultiVolume(Vec<CachedVolume>),
 }
 
 #[derive(Debug, Default)]
@@ -73,63 +91,29 @@ pub fn mime_for_path(name: &str) -> &'static str {
     }
 }
 
-/// 生成单页漫画清单元数据并写入内存缓存（支持文件夹 & .zip/.cbz 免解压直读）。
-pub fn load_comic_manifest(
-    item_id: &str,
-    title: &str,
-    abs_path: &Path,
-    cache: &mut ComicCache,
-) -> Result<ComicManifest, String> {
-    if !abs_path.exists() {
-        return Err(format!("漫画路径不存在: {}", abs_path.display()));
-    }
-
-    if abs_path.is_file() {
-        if !ext_in(abs_path, &["zip", "cbz"]) {
-            return Err("当前内置直读支持文件夹与 .zip/.cbz，.rar/.7z 直读将在 Phase 3 通过 7z 桥接提供".to_string());
-        }
-        let file = File::open(abs_path).map_err(|e| format!("打开压缩包失败: {e}"))?;
-        let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("解析 ZIP 失败: {e}"))?;
-        let mut names: Vec<String> = Vec::new();
-        for i in 0..archive.len() {
-            if let Ok(entry) = archive.by_index(i) {
-                if entry.is_dir() {
-                    continue;
-                }
-                let name = entry.name().to_string();
-                if name.starts_with("__MACOSX/") {
-                    continue;
-                }
-                if ext_in(Path::new(&name), IMAGE_EXTS) {
-                    names.push(name);
-                }
+fn list_zip_images(archive_path: &Path) -> Result<Vec<String>, String> {
+    let file = File::open(archive_path).map_err(|e| format!("打开压缩包失败: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("解析 ZIP 失败: {e}"))?;
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().to_string();
+            if name.starts_with("__MACOSX/") {
+                continue;
+            }
+            if ext_in(Path::new(&name), IMAGE_EXTS) {
+                names.push(name);
             }
         }
-        names.sort_by(|a, b| nat_cmp(a, b));
-        let pages: Vec<ComicPageInfo> = names
-            .iter()
-            .enumerate()
-            .map(|(index, name)| ComicPageInfo {
-                index,
-                name: name.clone(),
-            })
-            .collect();
-        cache.entries.insert(
-            item_id.to_string(),
-            CachedComicSource::Zip {
-                archive_path: abs_path.to_path_buf(),
-                entries: names,
-            },
-        );
-        return Ok(ComicManifest {
-            item_id: item_id.to_string(),
-            title: title.to_string(),
-            is_archive: true,
-            pages,
-        });
     }
+    names.sort_by(|a, b| nat_cmp(a, b));
+    Ok(names)
+}
 
-    // 文件夹漫画（最多向下扫描 3 层，支持按话分子目录）
+fn list_folder_images(abs_path: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = Vec::new();
     for entry in WalkDir::new(abs_path).max_depth(3).into_iter().filter_map(|e| e.ok()) {
         if !entry.file_type().is_file() {
@@ -154,7 +138,91 @@ pub fn load_comic_manifest(
             .unwrap_or_default();
         nat_cmp(&ra, &rb)
     });
+    files
+}
 
+fn read_zip_entry_bytes(archive_path: &Path, entry_name: &str) -> Result<(Vec<u8>, &'static str), String> {
+    let file = File::open(archive_path).map_err(|e| format!("打开压缩包失败: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("解析 ZIP 失败: {e}"))?;
+    let mut entry = archive
+        .by_name(entry_name)
+        .map_err(|e| format!("读取压缩包内页面失败: {e}"))?;
+    let mut buf = Vec::with_capacity(entry.size() as usize);
+    entry
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("解压页面字节失败: {e}"))?;
+    Ok((buf, mime_for_path(entry_name)))
+}
+
+/// 生成单页或多卷漫画清单元数据并写入内存缓存（支持文件夹散图、单包 .zip/.cbz、以及文件夹内多卷 .zip/.cbz）。
+pub fn load_comic_manifest(
+    item_id: &str,
+    title: &str,
+    abs_path: &Path,
+    cache: &mut ComicCache,
+) -> Result<ComicManifest, String> {
+    if !abs_path.exists() {
+        return Err(format!("漫画路径不存在: {}", abs_path.display()));
+    }
+
+    if abs_path.is_file() {
+        if !ext_in(abs_path, &["zip", "cbz"]) {
+            return Err("当前内置直读支持文件夹与 .zip/.cbz".to_string());
+        }
+        let names = list_zip_images(abs_path)?;
+        let pages: Vec<ComicPageInfo> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| ComicPageInfo {
+                index,
+                name: name.clone(),
+            })
+            .collect();
+        let volumes = if pages.is_empty() {
+            Vec::new()
+        } else {
+            vec![ComicVolumeInfo {
+                index: 0,
+                name: title.to_string(),
+                start_page: 0,
+                page_count: pages.len(),
+            }]
+        };
+        cache.entries.insert(
+            item_id.to_string(),
+            CachedComicSource::Zip {
+                archive_path: abs_path.to_path_buf(),
+                entries: names,
+            },
+        );
+        return Ok(ComicManifest {
+            item_id: item_id.to_string(),
+            title: title.to_string(),
+            is_archive: true,
+            pages,
+            volumes,
+        });
+    }
+
+    // 文件夹漫画：如果包含 .zip/.cbz 分卷压缩包，按自然顺序拼成多卷连续阅读
+    let archives = crate::scanner::find_folder_comic_archives(abs_path);
+    if !archives.is_empty() {
+        let pairs: Vec<(String, PathBuf)> = archives
+            .into_iter()
+            .map(|p| {
+                let vol_name = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Volume")
+                    .to_string();
+                (vol_name, p)
+            })
+            .collect();
+        return load_comic_collection_manifest(item_id, title, &pairs, cache);
+    }
+
+    // 纯散图文件夹（最多向下扫描 3 层，支持按话分子目录）
+    let files = list_folder_images(abs_path);
     let pages: Vec<ComicPageInfo> = files
         .iter()
         .enumerate()
@@ -166,6 +234,16 @@ pub fn load_comic_manifest(
                 .unwrap_or_else(|_| p.file_name().unwrap_or_default().to_string_lossy().into_owned()),
         })
         .collect();
+    let volumes = if pages.is_empty() {
+        Vec::new()
+    } else {
+        vec![ComicVolumeInfo {
+            index: 0,
+            name: title.to_string(),
+            start_page: 0,
+            page_count: pages.len(),
+        }]
+    };
 
     cache
         .entries
@@ -176,6 +254,103 @@ pub fn load_comic_manifest(
         title: title.to_string(),
         is_archive: false,
         pages,
+        volumes,
+    })
+}
+
+/// 将多个独立漫画文件/文件夹（例如用户手动合并的合集）拼接为一个连续阅读的清单元数据。
+pub fn load_comic_collection_manifest(
+    collection_id: &str,
+    title: &str,
+    volume_items: &[(String, PathBuf)],
+    cache: &mut ComicCache,
+) -> Result<ComicManifest, String> {
+    let mut pages: Vec<ComicPageInfo> = Vec::new();
+    let mut volumes: Vec<ComicVolumeInfo> = Vec::new();
+    let mut cached_vols: Vec<CachedVolume> = Vec::new();
+    let mut has_archive = false;
+
+    for (vol_name, abs_path) in volume_items {
+        if !abs_path.exists() {
+            continue;
+        }
+        let start_page = pages.len();
+        if abs_path.is_file() {
+            if !ext_in(abs_path, &["zip", "cbz"]) {
+                continue;
+            }
+            let Ok(names) = list_zip_images(abs_path) else {
+                continue;
+            };
+            if names.is_empty() {
+                continue;
+            }
+            has_archive = true;
+            let count = names.len();
+            for name in &names {
+                pages.push(ComicPageInfo {
+                    index: pages.len(),
+                    name: name.clone(),
+                });
+            }
+            let vol_idx = volumes.len();
+            volumes.push(ComicVolumeInfo {
+                index: vol_idx,
+                name: vol_name.clone(),
+                start_page,
+                page_count: count,
+            });
+            cached_vols.push(CachedVolume {
+                name: vol_name.clone(),
+                start_page,
+                page_count: count,
+                source: CachedVolumeSource::Zip {
+                    archive_path: abs_path.clone(),
+                    entries: names,
+                },
+            });
+        } else {
+            let files = list_folder_images(abs_path);
+            if files.is_empty() {
+                continue;
+            }
+            let count = files.len();
+            for p in &files {
+                pages.push(ComicPageInfo {
+                    index: pages.len(),
+                    name: p
+                        .strip_prefix(abs_path)
+                        .map(normalize_rel_path)
+                        .unwrap_or_else(|_| p.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+                });
+            }
+            let vol_idx = volumes.len();
+            volumes.push(ComicVolumeInfo {
+                index: vol_idx,
+                name: vol_name.clone(),
+                start_page,
+                page_count: count,
+            });
+            cached_vols.push(CachedVolume {
+                name: vol_name.clone(),
+                start_page,
+                page_count: count,
+                source: CachedVolumeSource::Folder(files),
+            });
+        }
+    }
+
+    cache.entries.insert(
+        collection_id.to_string(),
+        CachedComicSource::MultiVolume(cached_vols),
+    );
+
+    Ok(ComicManifest {
+        item_id: collection_id.to_string(),
+        title: title.to_string(),
+        is_archive: has_archive,
+        pages,
+        volumes,
     })
 }
 
@@ -200,17 +375,33 @@ pub fn read_comic_page(
             let name = entries
                 .get(page_index)
                 .ok_or_else(|| format!("页码越界: {page_index}"))?;
-            let file = File::open(archive_path).map_err(|e| format!("打开压缩包失败: {e}"))?;
-            let mut archive =
-                zip::ZipArchive::new(file).map_err(|e| format!("解析 ZIP 失败: {e}"))?;
-            let mut entry = archive
-                .by_name(name)
-                .map_err(|e| format!("读取压缩包内页面失败: {e}"))?;
-            let mut buf = Vec::with_capacity(entry.size() as usize);
-            entry
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("解压页面字节失败: {e}"))?;
-            Ok((buf, mime_for_path(name)))
+            read_zip_entry_bytes(archive_path, name)
+        }
+        CachedComicSource::MultiVolume(volumes) => {
+            let vol = volumes
+                .iter()
+                .find(|v| page_index >= v.start_page && page_index < v.start_page + v.page_count)
+                .ok_or_else(|| format!("页码越界: {page_index}"))?;
+            let local_idx = page_index - vol.start_page;
+            match &vol.source {
+                CachedVolumeSource::Folder(files) => {
+                    let path = files
+                        .get(local_idx)
+                        .ok_or_else(|| format!("卷内页码越界: {local_idx}"))?;
+                    let bytes = fs::read(path).map_err(|e| format!("读取图片失败: {e}"))?;
+                    let mime = mime_for_path(&path.to_string_lossy());
+                    Ok((bytes, mime))
+                }
+                CachedVolumeSource::Zip {
+                    archive_path,
+                    entries,
+                } => {
+                    let name = entries
+                        .get(local_idx)
+                        .ok_or_else(|| format!("卷内页码越界: {local_idx}"))?;
+                    read_zip_entry_bytes(archive_path, name)
+                }
+            }
         }
     }
 }
@@ -765,6 +956,43 @@ mod tests {
         let (bytes, mime) = read_comic_page(src, 1).unwrap();
         assert_eq!(bytes, b"page2");
         assert_eq!(mime, "image/jpeg");
+    }
+
+    #[test]
+    fn test_multi_volume_folder_manifest_and_cross_volume_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_cbz = |name: &str, entries: &[(&str, &[u8])]| {
+            let path = tmp.path().join(name);
+            let file = File::create(&path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opt = zip::write::SimpleFileOptions::default();
+            for (ename, payload) in entries {
+                zip.start_file(*ename, opt).unwrap();
+                zip.write_all(payload).unwrap();
+            }
+            zip.finish().unwrap();
+        };
+        make_cbz("Work 10.cbz", &[("01.jpg", b"v10-p1")]);
+        make_cbz("Work 2.cbz", &[("01.jpg", b"v2-p1"), ("02.jpg", b"v2-p2")]);
+        make_cbz("Work 1.zip", &[("01.jpg", b"v1-p1")]);
+
+        let mut cache = ComicCache::default();
+        let manifest = load_comic_manifest("col-1", "Work", tmp.path(), &mut cache).unwrap();
+        assert!(manifest.is_archive);
+        assert_eq!(manifest.volumes.len(), 3);
+        assert_eq!(manifest.pages.len(), 4);
+        assert_eq!(manifest.volumes[0].name, "Work 1");
+        assert_eq!(manifest.volumes[0].start_page, 0);
+        assert_eq!(manifest.volumes[1].name, "Work 2");
+        assert_eq!(manifest.volumes[1].start_page, 1);
+        assert_eq!(manifest.volumes[2].name, "Work 10");
+        assert_eq!(manifest.volumes[2].start_page, 3);
+
+        let src = cache.entries.get("col-1").unwrap();
+        assert_eq!(read_comic_page(src, 0).unwrap().0, b"v1-p1");
+        assert_eq!(read_comic_page(src, 1).unwrap().0, b"v2-p1");
+        assert_eq!(read_comic_page(src, 2).unwrap().0, b"v2-p2");
+        assert_eq!(read_comic_page(src, 3).unwrap().0, b"v10-p1");
     }
 
     #[test]

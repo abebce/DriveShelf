@@ -2,16 +2,23 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ArrowLeftRight,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Columns2,
+  List,
   Maximize2,
   ScrollText,
   Square,
   X,
 } from 'lucide-vue-next'
 import type { ComicManifest, ComicProgress, ComicReadMode } from '../types'
-import { comicPageUrl, computeSpreadIndices, stepPage } from '../utils/reader'
+import {
+  comicPageUrl,
+  computeSpreadIndices,
+  findVolumeIndexForPage,
+  stepPage,
+} from '../utils/reader'
 
 const props = defineProps<{
   manifest: ComicManifest
@@ -24,13 +31,49 @@ const emit = defineEmits<{
 }>()
 
 const totalPages = computed(() => props.manifest.pages.length)
-const currentPage = ref(
-  Math.max(0, Math.min(props.initialProgress?.page ?? 0, Math.max(0, props.manifest.pages.length - 1))),
-)
+const volumes = computed(() => props.manifest.volumes ?? [])
+const hasMultiVolumes = computed(() => volumes.value.length > 1)
+const showVolumeMenu = ref(false)
+
+function resolveInitialPage(): number {
+  const maxPage = Math.max(0, props.manifest.pages.length - 1)
+  const p = props.initialProgress
+  if (!p) return 0
+  if (volumes.value.length > 1 && p.volume_name) {
+    const matched = volumes.value.find((v) => v.name === p.volume_name)
+    if (matched) {
+      const local = Math.max(0, Math.min(p.volume_page ?? 0, Math.max(0, matched.page_count - 1)))
+      return Math.max(0, Math.min(matched.start_page + local, maxPage))
+    }
+  }
+  return Math.max(0, Math.min(p.page ?? 0, maxPage))
+}
+
+const currentPage = ref(resolveInitialPage())
 const mode = ref<ComicReadMode>(props.initialProgress?.mode ?? 'single')
 const rtl = ref<boolean>(props.initialProgress?.rtl ?? true)
 const fitWidth = ref<boolean>(false)
 const webtoonContainer = ref<HTMLElement | null>(null)
+
+const currentVolumeIndex = computed(() =>
+  findVolumeIndexForPage(volumes.value, currentPage.value),
+)
+const currentVolume = computed(() => volumes.value[currentVolumeIndex.value] ?? null)
+const currentVolumeLocalPage = computed(() => {
+  const v = currentVolume.value
+  if (!v) return currentPage.value
+  return Math.max(0, currentPage.value - v.start_page)
+})
+
+const volumeStartMap = computed(() => {
+  const map = new Map<number, { index: number; name: string; page_count: number }>()
+  if (volumes.value.length > 1) {
+    for (const v of volumes.value) {
+      map.set(v.start_page, v)
+    }
+  }
+  return map
+})
 
 const spreadIndices = computed(() =>
   computeSpreadIndices(currentPage.value, totalPages.value, mode.value, rtl.value),
@@ -39,15 +82,25 @@ const spreadIndices = computed(() =>
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let wheelLock = 0
 
+function buildProgressPayload(): ComicProgress {
+  const payload: ComicProgress = {
+    page: currentPage.value,
+    total: totalPages.value,
+    mode: mode.value,
+    rtl: rtl.value,
+  }
+  if (hasMultiVolumes.value && currentVolume.value) {
+    payload.volume_index = currentVolume.value.index
+    payload.volume_page = currentVolumeLocalPage.value
+    payload.volume_name = currentVolume.value.name
+  }
+  return payload
+}
+
 function scheduleSave() {
   if (saveTimer) clearTimeout(saveTimer)
   saveTimer = setTimeout(() => {
-    emit('saveProgress', {
-      page: currentPage.value,
-      total: totalPages.value,
-      mode: mode.value,
-      rtl: rtl.value,
-    })
+    emit('saveProgress', buildProgressPayload())
   }, 400)
 }
 
@@ -56,12 +109,14 @@ function flushSave() {
     clearTimeout(saveTimer)
     saveTimer = null
   }
-  emit('saveProgress', {
-    page: currentPage.value,
-    total: totalPages.value,
-    mode: mode.value,
-    rtl: rtl.value,
-  })
+  emit('saveProgress', buildProgressPayload())
+}
+
+function jumpToVolume(volIdx: number) {
+  const vol = volumes.value[volIdx]
+  if (!vol) return
+  showVolumeMenu.value = false
+  jumpToPage(vol.start_page)
 }
 
 watch([currentPage, mode, rtl], () => {
@@ -150,6 +205,10 @@ function handleWebtoonScroll() {
 
 function handleKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
+    if (showVolumeMenu.value) {
+      showVolumeMenu.value = false
+      return
+    }
     handleClose()
     return
   }
@@ -197,11 +256,58 @@ onBeforeUnmount(() => {
 <template>
   <div class="fixed inset-0 z-50 bg-[#0d0e11] text-[#edeff3] flex flex-col select-none">
     <!-- Top Bar -->
-    <header class="h-12 px-4 bg-[#14161a]/95 border-b border-white/[0.08] flex items-center gap-3 shrink-0">
+    <header class="h-12 px-4 bg-[#14161a]/95 border-b border-white/[0.08] flex items-center gap-3 shrink-0 relative z-20">
       <div class="min-w-0 flex items-center gap-2">
-        <span class="text-sm font-medium truncate max-w-md">{{ manifest.title }}</span>
+        <span class="text-sm font-medium truncate max-w-xs">{{ manifest.title }}</span>
+
+        <!-- Multi-Volume Exact Jump Selector -->
+        <div v-if="hasMultiVolumes" class="relative shrink-0">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md border border-white/[0.14] bg-white/[0.06] hover:bg-white/[0.12] text-[#dce2ee] transition max-w-[220px]"
+            title="选择分卷直接跳转阅读"
+            @click="showVolumeMenu = !showVolumeMenu"
+          >
+            <List class="w-3.5 h-3.5 text-[#7cb0ff] shrink-0" />
+            <span class="truncate">第 {{ currentVolumeIndex + 1 }}/{{ volumes.length }} 卷</span>
+            <ChevronDown class="w-3 h-3 opacity-70 shrink-0" />
+          </button>
+
+          <div
+            v-if="showVolumeMenu"
+            class="fixed inset-0 z-10"
+            @click="showVolumeMenu = false"
+          />
+
+          <div
+            v-if="showVolumeMenu"
+            class="absolute left-0 top-full mt-1.5 z-20 w-80 max-h-80 overflow-y-auto rounded-xl border border-white/[0.12] bg-[#1a1d23] shadow-2xl p-1.5 space-y-0.5"
+          >
+            <div class="px-2.5 py-1.5 text-[11px] text-[#8d96a5] border-b border-white/[0.07] mb-1">
+              选择分卷直接跳转（共 {{ volumes.length }} 卷 · {{ totalPages }} 页）
+            </div>
+            <button
+              v-for="v in volumes"
+              :key="v.index"
+              type="button"
+              class="w-full px-2.5 py-2 rounded-lg text-left text-xs flex items-center justify-between gap-2 transition"
+              :class="
+                v.index === currentVolumeIndex
+                  ? 'bg-[#4c8bf5]/20 text-[#9dc4ff] font-medium'
+                  : 'text-[#d0d5df] hover:bg-white/[0.07]'
+              "
+              @click="jumpToVolume(v.index)"
+            >
+              <span class="truncate flex-1 min-w-0">
+                <span class="font-mono opacity-65 mr-1.5">{{ v.index + 1 }}.</span>{{ v.name }}
+              </span>
+              <span class="text-[10px] font-mono text-[#8d96a5] shrink-0">{{ v.page_count }} 页</span>
+            </button>
+          </div>
+        </div>
+
         <span
-          v-if="manifest.is_archive"
+          v-else-if="manifest.is_archive"
           class="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.07] text-[#989fab] shrink-0"
         >
           免解压直读
@@ -296,15 +402,26 @@ onBeforeUnmount(() => {
       class="flex-1 overflow-y-auto flex flex-col items-center py-4 gap-1 bg-zinc-950"
       @scroll.passive="handleWebtoonScroll"
     >
-      <img
-        v-for="p in manifest.pages"
-        :key="p.index"
-        :data-page="p.index"
-        :src="comicPageUrl(manifest.item_id, p.index)"
-        :alt="p.name"
-        loading="lazy"
-        class="max-w-3xl w-full h-auto block select-none"
-      />
+      <template v-for="p in manifest.pages" :key="p.index">
+        <div
+          v-if="volumeStartMap.has(p.index)"
+          class="max-w-3xl w-full py-2.5 px-4 my-2 rounded-lg bg-white/[0.06] border border-white/[0.09] text-xs text-[#b7c0d0] flex items-center justify-between gap-2"
+        >
+          <span class="truncate font-medium">
+            第 {{ volumeStartMap.get(p.index)!.index + 1 }} 卷 · {{ volumeStartMap.get(p.index)!.name }}
+          </span>
+          <span class="font-mono text-[11px] text-[#8d96a5] shrink-0">
+            {{ volumeStartMap.get(p.index)!.page_count }} 页
+          </span>
+        </div>
+        <img
+          :data-page="p.index"
+          :src="comicPageUrl(manifest.item_id, p.index)"
+          :alt="p.name"
+          loading="lazy"
+          class="max-w-3xl w-full h-auto block select-none"
+        />
+      </template>
     </div>
 
     <!-- Single / Double Page Canvas -->
@@ -356,7 +473,14 @@ onBeforeUnmount(() => {
       v-if="totalPages > 1"
       class="h-10 px-4 bg-[#14161a]/95 border-t border-white/[0.08] flex items-center gap-3 shrink-0 text-xs"
     >
-      <span class="font-mono text-[#989fab] truncate max-w-[200px]">
+      <span
+        v-if="hasMultiVolumes && currentVolume"
+        class="font-mono text-[#7cb0ff] truncate max-w-[260px]"
+        :title="currentVolume.name"
+      >
+        第{{ currentVolumeIndex + 1 }}卷 ({{ currentVolumeLocalPage + 1 }}/{{ currentVolume.page_count }}) · {{ currentVolume.name }}
+      </span>
+      <span v-else class="font-mono text-[#989fab] truncate max-w-[200px]">
         {{ manifest.pages[currentPage]?.name }}
       </span>
       <input
@@ -367,7 +491,7 @@ onBeforeUnmount(() => {
         class="flex-1 accent-[#4c8bf5] cursor-pointer"
         @input="jumpToPage(Number(($event.target as HTMLInputElement).value))"
       />
-      <span class="font-mono text-[#989fab] w-16 text-right">
+      <span class="font-mono text-[#989fab] w-20 text-right">
         {{ currentPage + 1 }} / {{ totalPages }}
       </span>
     </footer>

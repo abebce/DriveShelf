@@ -56,6 +56,9 @@ export interface Item {
   created_at: number
   updated_at: number
   missing: boolean
+  is_collection?: boolean
+  parent_id?: string | null
+  volume_count?: number
   tags: Tag[]
 }
 
@@ -141,11 +144,19 @@ export interface ComicPageInfo {
   name: string
 }
 
+export interface ComicVolumeInfo {
+  index: number
+  name: string
+  start_page: number
+  page_count: number
+}
+
 export interface ComicManifest {
   item_id: string
   title: string
   is_archive: boolean
   pages: ComicPageInfo[]
+  volumes?: ComicVolumeInfo[]
 }
 
 export interface SubtitleCue {
@@ -177,6 +188,9 @@ export interface ComicProgress {
   total: number
   mode?: ComicReadMode
   rtl?: boolean
+  volume_index?: number
+  volume_page?: number
+  volume_name?: string
 }
 
 export interface AudioProgress {

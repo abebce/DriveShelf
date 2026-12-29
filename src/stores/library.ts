@@ -354,15 +354,95 @@ export const useLibraryStore = defineStore('library', () => {
     }
   }
 
-  async function openComic(item: Item) {
+  async function openComic(item: Item, startVolumeIndex?: number) {
     try {
       const manifest = await invoke<ComicManifest>('get_comic_pages', { itemId: item.id })
+      let initialProgress = parseComicProgress(item.progress_json)
+      if (
+        startVolumeIndex != null &&
+        manifest.volumes &&
+        manifest.volumes[startVolumeIndex]
+      ) {
+        const targetVol = manifest.volumes[startVolumeIndex]
+        initialProgress = {
+          page: targetVol.start_page,
+          total: manifest.pages.length,
+          mode: initialProgress?.mode ?? 'single',
+          rtl: initialProgress?.rtl ?? true,
+          volume_index: startVolumeIndex,
+          volume_page: 0,
+          volume_name: targetVol.name,
+        }
+      }
       activeComic.value = {
         manifest,
-        initialProgress: parseComicProgress(item.progress_json),
+        initialProgress,
       }
     } catch (e) {
       showToast(String(e), 'error')
+    }
+  }
+
+  async function mergeComicCollection(itemIds: string[], title?: string) {
+    if (itemIds.length < 2) {
+      showToast('请至少选择 2 本漫画再合并为合集', 'info')
+      return null
+    }
+    try {
+      const col = await invoke<Item>('merge_comic_collection', {
+        itemIds,
+        title: title?.trim() || null,
+      })
+      batchSelectedIds.value = []
+      batchMode.value = false
+      showToast(`已合并 ${col.volume_count ?? itemIds.length} 卷为「${col.title}」`, 'success')
+      await refreshAll()
+      return col
+    } catch (e) {
+      showToast(String(e), 'error')
+      return null
+    }
+  }
+
+  async function splitComicCollection(collectionId: string) {
+    try {
+      const restored = await invoke<number>('split_comic_collection', { collectionId })
+      if (selectedItemId.value === collectionId) {
+        selectedItemId.value = null
+      }
+      showToast(`已拆分为 ${restored} 张独立卡片（未删除任何文件）`, 'success')
+      await refreshAll()
+      return restored
+    } catch (e) {
+      showToast(String(e), 'error')
+      return 0
+    }
+  }
+
+  async function getComicVolumes(itemId: string): Promise<Item[]> {
+    try {
+      return await invoke<Item[]>('get_comic_volumes', { itemId })
+    } catch {
+      return []
+    }
+  }
+
+  async function listComicFolderVolumes(itemId: string): Promise<string[]> {
+    try {
+      return await invoke<string[]>('list_comic_folder_volumes', { itemId })
+    } catch {
+      return []
+    }
+  }
+
+  async function reorderCollectionVolumes(collectionId: string, childIds: string[]) {
+    try {
+      await invoke('reorder_collection_volumes', { collectionId, childIds })
+      showToast('已更新分卷顺序', 'success')
+      return true
+    } catch (e) {
+      showToast(String(e), 'error')
+      return false
     }
   }
 
@@ -699,13 +779,14 @@ export const useLibraryStore = defineStore('library', () => {
     }
   }
 
-  async function previewTitleCleanup(): Promise<CleanupProposal[]> {
-    return await invoke<CleanupProposal[]>('preview_title_cleanup')
+  async function previewTitleCleanup(mediaType?: 'game' | 'comic'): Promise<CleanupProposal[]> {
+    const mt = mediaType ?? (activeNav.value === 'comic' ? 'comic' : 'game')
+    return await invoke<CleanupProposal[]>('preview_title_cleanup', { mediaType: mt })
   }
 
   async function applyTitleCleanup(entries: CleanupApplyEntry[]): Promise<number> {
     const count = await invoke<number>('apply_title_cleanup', { entries })
-    showToast(`已整理 ${count} 项标题与评价（未改动任何硬盘文件）`, 'success')
+    showToast(`已整理 ${count} 项标题与标签（未改动任何硬盘文件）`, 'success')
     await refreshAll()
     return count
   }
@@ -791,6 +872,11 @@ export const useLibraryStore = defineStore('library', () => {
     launchItem,
     listGameExecutables,
     openComic,
+    mergeComicCollection,
+    splitComicCollection,
+    getComicVolumes,
+    listComicFolderVolumes,
+    reorderCollectionVolumes,
     openAudio,
     openNovel,
     openVideoEpisodes,

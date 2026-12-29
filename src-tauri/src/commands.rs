@@ -528,9 +528,20 @@ pub fn resolve_item_abs(paths: &AppPaths, item: &Item) -> Result<PathBuf, String
 
 #[tauri::command]
 pub fn open_item_folder(state: State<'_, AppState>, item_id: String) -> Result<(), String> {
-    let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    let item = db::get_item(&conn, &state.paths, &item_id)?;
-    let abs = resolve_item_abs(&state.paths, &item)?;
+    let (item, first_vol) = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        let item = db::get_item(&conn, &state.paths, &item_id)?;
+        let first_vol = if item.is_collection {
+            db::get_collection_volumes(&conn, &state.paths, &item.id)?
+                .into_iter()
+                .next()
+        } else {
+            None
+        };
+        (item, first_vol)
+    };
+    let target_item = first_vol.as_ref().unwrap_or(&item);
+    let abs = resolve_item_abs(&state.paths, target_item)?;
     let target = if abs.is_file() {
         abs.parent().unwrap_or(&abs).to_path_buf()
     } else {
@@ -690,15 +701,107 @@ pub fn launch_item(
 
 #[tauri::command]
 pub fn get_comic_pages(state: State<'_, AppState>, item_id: String) -> Result<ComicManifest, String> {
-    let item = {
+    let (item, volume_pairs) = {
         let conn = state.conn.lock().map_err(|e| e.to_string())?;
         let item = db::get_item(&conn, &state.paths, &item_id)?;
         db::record_open(&conn, &item_id)?;
-        item
+        let pairs = if item.is_collection {
+            let children = db::get_collection_volumes(&conn, &state.paths, &item.id)?;
+            let mut out = Vec::with_capacity(children.len());
+            for ch in children {
+                if let Ok(abs) = resolve_item_abs(&state.paths, &ch) {
+                    out.push((ch.title, abs));
+                }
+            }
+            Some(out)
+        } else {
+            None
+        };
+        (item, pairs)
+    };
+    let mut cache = state.comic_cache.lock().map_err(|e| e.to_string())?;
+    if let Some(pairs) = volume_pairs {
+        return media::load_comic_collection_manifest(&item.id, &item.title, &pairs, &mut cache);
+    }
+    let abs = resolve_item_abs(&state.paths, &item)?;
+    media::load_comic_manifest(&item.id, &item.title, &abs, &mut cache)
+}
+
+#[tauri::command]
+pub fn merge_comic_collection(
+    state: State<'_, AppState>,
+    item_ids: Vec<String>,
+    title: Option<String>,
+) -> Result<Item, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let col = db::create_comic_collection(
+        &conn,
+        &state.paths,
+        &item_ids,
+        title.as_deref().unwrap_or(""),
+    )?;
+    if let Ok(mut cache) = state.comic_cache.lock() {
+        cache.entries.remove(&col.id);
+    }
+    Ok(col)
+}
+
+#[tauri::command]
+pub fn split_comic_collection(
+    state: State<'_, AppState>,
+    collection_id: String,
+) -> Result<usize, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let restored = db::split_comic_collection(&conn, &collection_id)?;
+    if let Ok(mut cache) = state.comic_cache.lock() {
+        cache.entries.remove(&collection_id);
+    }
+    Ok(restored)
+}
+
+#[tauri::command]
+pub fn get_comic_volumes(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<Vec<Item>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    db::get_collection_volumes(&conn, &state.paths, &item_id)
+}
+
+#[tauri::command]
+pub fn list_comic_folder_volumes(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<Vec<String>, String> {
+    let item = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        db::get_item(&conn, &state.paths, &item_id)?
     };
     let abs = resolve_item_abs(&state.paths, &item)?;
-    let mut cache = state.comic_cache.lock().map_err(|e| e.to_string())?;
-    media::load_comic_manifest(&item.id, &item.title, &abs, &mut cache)
+    let archives = scanner::find_folder_comic_archives(&abs);
+    Ok(archives
+        .into_iter()
+        .map(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Volume")
+                .to_string()
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub fn reorder_collection_volumes(
+    state: State<'_, AppState>,
+    collection_id: String,
+    child_ids: Vec<String>,
+) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    db::reorder_collection_volumes(&conn, &collection_id, &child_ids)?;
+    if let Ok(mut cache) = state.comic_cache.lock() {
+        cache.entries.remove(&collection_id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -789,7 +892,15 @@ pub fn regenerate_cover(state: State<'_, AppState>, item_id: String) -> Result<I
     let ffmpeg = media::resolve_ffmpeg(&cfg.ffmpeg_path, &state.paths.tools_dir);
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let item = db::get_item(&conn, &state.paths, &item_id)?;
-    let abs = resolve_item_abs(&state.paths, &item)?;
+    let source_item = if item.is_collection {
+        db::get_collection_volumes(&conn, &state.paths, &item.id)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "该合集下没有可用分卷".to_string())?
+    } else {
+        item.clone()
+    };
+    let abs = resolve_item_abs(&state.paths, &source_item)?;
     let is_file = abs.is_file();
     let (cover_rel, crop_json) = scanner::extract_cover_for_item(
         &abs,
@@ -898,6 +1009,12 @@ fn load_raw_cover_image(paths: &AppPaths, item: &Item) -> Result<image::DynamicI
             if let Some(bytes) = scanner::extract_zip_first_image(&abs) {
                 return image::load_from_memory(&bytes).map_err(|e| format!("解码压缩包封面失败: {e}"));
             }
+        } else if item.media_type == "comic" {
+            if let Some(first_arc) = scanner::find_folder_comic_archives(&abs).first() {
+                if let Some(bytes) = scanner::extract_zip_first_image(first_arc) {
+                    return image::load_from_memory(&bytes).map_err(|e| format!("解码压缩包封面失败: {e}"));
+                }
+            }
         }
     }
     Err("未找到可供裁剪的封面原图".to_string())
@@ -987,23 +1104,36 @@ pub fn list_game_executables(
 }
 
 #[tauri::command]
-pub fn preview_title_cleanup(state: State<'_, AppState>) -> Result<Vec<CleanupProposal>, String> {
+pub fn preview_title_cleanup(
+    state: State<'_, AppState>,
+    media_type: Option<String>,
+) -> Result<Vec<CleanupProposal>, String> {
+    let mt = match media_type.as_deref() {
+        Some("comic") => "comic",
+        _ => "game",
+    };
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    let games = db::query_items(
+    let items = db::query_items(
         &conn,
         &state.paths,
         &ItemQuery {
-            media_type: Some("game".to_string()),
+            media_type: Some(mt.to_string()),
             sort_by: Some("title_asc".to_string()),
             limit: Some(5000),
             ..Default::default()
         },
     )?;
-    let mut proposals: Vec<CleanupProposal> = games
+    let mut proposals: Vec<CleanupProposal> = items
         .iter()
-        .filter_map(scanner::analyze_title_cleanup)
+        .filter_map(|it| {
+            if mt == "comic" {
+                scanner::analyze_comic_title_cleanup(it)
+            } else {
+                scanner::analyze_title_cleanup(it)
+            }
+        })
         .collect();
-    // 含评价拆分或缺失社团的排在最前面，方便用户一眼核对
+    // 含评价拆分或缺失社团/作者的排在最前面，方便用户一眼核对
     proposals.sort_by(|a, b| {
         let score = |p: &CleanupProposal| -> u8 {
             (if p.proposed_review.is_some() { 2 } else { 0 })

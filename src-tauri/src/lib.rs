@@ -31,11 +31,37 @@ fn serve_comic_page(state: &AppState, path: &str) -> Response<Vec<u8>> {
             Err(_) => return text_resp(StatusCode::INTERNAL_SERVER_ERROR, "cache lock failed"),
         };
         if !cache.entries.contains_key(item_id) {
-            let item = match state.conn.lock().ok().and_then(|conn| db::get_item(&conn, &state.paths, item_id).ok()) {
-                Some(i) => i,
-                None => return text_resp(StatusCode::NOT_FOUND, "item not found"),
+            let loaded = match state.conn.lock().ok() {
+                Some(conn) => match db::get_item(&conn, &state.paths, item_id).ok() {
+                    Some(i) if i.is_collection => {
+                        let children = db::get_collection_volumes(&conn, &state.paths, &i.id)
+                            .unwrap_or_default();
+                        let pairs: Vec<(String, std::path::PathBuf)> = children
+                            .into_iter()
+                            .filter_map(|ch| {
+                                commands::resolve_item_abs(&state.paths, &ch)
+                                    .ok()
+                                    .map(|abs| (ch.title, abs))
+                            })
+                            .collect();
+                        Some((i, Some(pairs)))
+                    }
+                    Some(i) => Some((i, None)),
+                    None => None,
+                },
+                None => None,
             };
-            if let Ok(abs) = commands::resolve_item_abs(&state.paths, &item) {
+            let Some((item, pairs_opt)) = loaded else {
+                return text_resp(StatusCode::NOT_FOUND, "item not found");
+            };
+            if let Some(pairs) = pairs_opt {
+                let _ = media::load_comic_collection_manifest(
+                    &item.id,
+                    &item.title,
+                    &pairs,
+                    &mut cache,
+                );
+            } else if let Ok(abs) = commands::resolve_item_abs(&state.paths, &item) {
                 let _ = media::load_comic_manifest(&item.id, &item.title, &abs, &mut cache);
             }
         }
@@ -189,6 +215,11 @@ pub fn run() {
             commands::launch_item,
             commands::list_game_executables,
             commands::get_comic_pages,
+            commands::merge_comic_collection,
+            commands::split_comic_collection,
+            commands::get_comic_volumes,
+            commands::list_comic_folder_volumes,
+            commands::reorder_collection_volumes,
             commands::get_audio_tracks,
             commands::open_novel,
             commands::get_novel_chapter,

@@ -13,6 +13,7 @@ import {
   GripVertical,
   HardDrive,
   Headphones,
+  Layers,
   Minus,
   Moon,
   PanelLeftClose,
@@ -59,6 +60,7 @@ import {
   parseComicProgress,
   parseNovelProgress,
   parseVideoProgress,
+  suggestCollectionTitle,
 } from './utils/reader'
 
 const TAG_PANEL_STORAGE_KEY = 'driveshelf_tag_panel_open'
@@ -96,6 +98,9 @@ const isDark = ref(true)
 const batchTagNs = ref<TagNamespace>('tag')
 const batchTagInput = ref('')
 const batchDropdownOpen = ref(false)
+const showMergeModal = ref(false)
+const mergeTitleInput = ref('')
+const mergingCollection = ref(false)
 const brokenCoverIds = ref<Set<string>>(new Set())
 const coverSizes = ref<Record<string, CoverDimensions>>({})
 let searchTimer: ReturnType<typeof setTimeout> | null = null
@@ -321,10 +326,47 @@ function placeholderIcon(type: MediaType) {
   }
 }
 
+function openMergeCollectionModal() {
+  const selected = store.items.filter((i) => batchSelectedSet.value.has(i.id))
+  if (selected.length < 2) {
+    store.showToast('请至少选择 2 本漫画再合并为合集', 'info')
+    return
+  }
+  if (selected.some((i) => i.is_collection)) {
+    store.showToast('所选条目包含已有合集，请先拆分后再合并', 'info')
+    return
+  }
+  const sortedTitles = [...selected]
+    .sort((a, b) => a.rel_path.localeCompare(b.rel_path, undefined, { numeric: true }))
+    .map((i) => i.title)
+  mergeTitleInput.value = suggestCollectionTitle(sortedTitles)
+  showMergeModal.value = true
+}
+
+async function confirmMergeCollection() {
+  if (mergingCollection.value) return
+  mergingCollection.value = true
+  try {
+    const col = await store.mergeComicCollection(
+      [...store.batchSelectedIds],
+      mergeTitleInput.value.trim(),
+    )
+    if (col) {
+      showMergeModal.value = false
+    }
+  } finally {
+    mergingCollection.value = false
+  }
+}
+
 function itemProgressBadge(item: Item): string | null {
   if (item.media_type === 'comic') {
     const p = parseComicProgress(item.progress_json)
-    return p ? `${p.page + 1}/${p.total}` : null
+    if (!p) return null
+    if ((item.volume_count ?? 0) > 1 && p.volume_index != null) {
+      return `第${p.volume_index + 1}卷 · ${p.page + 1}/${p.total}`
+    }
+    return `${p.page + 1}/${p.total}`
   }
   if (item.media_type === 'audio') {
     const p = parseAudioProgress(item.progress_json)
@@ -773,16 +815,20 @@ function videoEpisodeCountBadge(item: Item): string | null {
             无评价
           </button>
 
-          <!-- Game-only quick entry to non-destructive Title/Review Cleanup -->
+          <!-- Game/Comic-only quick entry to non-destructive Title Cleanup -->
           <button
-            v-if="store.activeNav === 'game'"
+            v-if="store.activeNav === 'game' || store.activeNav === 'comic'"
             type="button"
             class="ml-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border border-ds-hairline text-ds-secondary hover:text-ds-accent hover:border-ds-accent/40 hover:bg-[var(--accent-soft)] transition"
-            title="预览并拆出文件夹名里的评语到「我的评价」（绝不改动硬盘文件）"
+            :title="
+              store.activeNav === 'comic'
+                ? '预览并识别开头 [作者] 加入标签、清理卡片标题（绝不改动硬盘文件）'
+                : '预览并拆出文件夹名里的评语到「我的评价」（绝不改动硬盘文件）'
+            "
             @click="store.showCleanupModal = true"
           >
             <Sparkles class="w-3 h-3" />
-            整理标题评价
+            {{ store.activeNav === 'comic' ? '整理作者与标题' : '整理标题评价' }}
           </button>
         </div>
 
@@ -1032,6 +1078,15 @@ function videoEpisodeCountBadge(item: Item): string | null {
                       {{ videoEpisodeCountBadge(item) }}
                     </span>
 
+                    <!-- Comic Multi-Volume Count Badge -->
+                    <span
+                      v-if="item.media_type === 'comic' && (item.volume_count ?? 0) > 1 && !store.batchMode"
+                      class="absolute top-2 left-2 z-[2] text-[10px] font-medium px-1.5 py-0.5 rounded bg-black/70 text-white/95 backdrop-blur-sm inline-flex items-center gap-1"
+                    >
+                      <Layers class="w-3 h-3 text-sky-300" />
+                      {{ item.volume_count }} 卷
+                    </span>
+
                     <!-- Novel Format Badge (TXT / EPUB / MD / PDF) -->
                     <span
                       v-if="novelFormatBadge(item) && !store.batchMode"
@@ -1205,6 +1260,17 @@ function videoEpisodeCountBadge(item: Item): string | null {
                   批量移除
                 </button>
                 <button
+                  v-if="store.activeNav === 'comic'"
+                  type="button"
+                  class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/12 text-sky-600 dark:text-sky-300 hover:bg-sky-500/20 text-xs font-medium disabled:opacity-40 transition"
+                  :disabled="store.batchSelectedIds.length < 2"
+                  title="将勾选的多卷漫画合并为书架上的一张卡片（不改动硬盘文件）"
+                  @click="openMergeCollectionModal"
+                >
+                  <Layers class="w-3.5 h-3.5" />
+                  合并为合集
+                </button>
+                <button
                   type="button"
                   class="px-2.5 py-1.5 rounded-lg text-xs text-ds-secondary hover:bg-ds-hover transition"
                   @click="store.toggleBatchMode(false)"
@@ -1237,11 +1303,16 @@ function videoEpisodeCountBadge(item: Item): string | null {
       :cover-version="store.coverVersion"
       :initial-cover-size="coverSizes[store.selectedItem.id] ?? null"
       :locale-emulator-configured="Boolean(store.config.locale_emulator_path.trim())"
-      :suppressed="Boolean(store.activeComic || store.activeNovel || store.activeVideo || store.showCleanupModal || store.activeCoverCrop)"
+      :suppressed="Boolean(store.activeComic || store.activeNovel || store.activeVideo || store.showCleanupModal || store.activeCoverCrop || showMergeModal)"
       :load-executables="store.listGameExecutables"
+      :load-comic-volumes="store.getComicVolumes"
+      :load-comic-folder-volumes="store.listComicFolderVolumes"
       @close="store.selectedItemId = null"
       @save="handleSaveItem"
       @open="store.openItem"
+      @open-comic-volume="(it, volIdx) => store.openComic(it, volIdx)"
+      @reorder-comic-volumes="store.reorderCollectionVolumes"
+      @split-comic-collection="store.splitComicCollection"
       @open-episodes="store.openVideoEpisodes"
       @open-folder="store.openFolder"
       @regenerate-cover="store.regenerateCover"
@@ -1264,13 +1335,71 @@ function videoEpisodeCountBadge(item: Item): string | null {
       @auto-crop="() => store.activeCoverCrop && store.autoCropCover(store.activeCoverCrop.sourceInfo.item_id)"
     />
 
-    <!-- Non-Destructive Title & Review Cleanup Preview Modal -->
+    <!-- Non-Destructive Title & Review/Author Cleanup Preview Modal -->
     <TitleCleanupModal
       v-if="store.showCleanupModal"
-      :load-preview="store.previewTitleCleanup"
+      :media-type="store.activeNav === 'comic' ? 'comic' : 'game'"
+      :load-preview="() => store.previewTitleCleanup(store.activeNav === 'comic' ? 'comic' : 'game')"
       :apply-entries="store.applyTitleCleanup"
       @close="store.showCleanupModal = false"
     />
+
+    <!-- Merge Comic Volumes Modal -->
+    <div
+      v-if="showMergeModal"
+      class="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4"
+      @click.self="!mergingCollection && (showMergeModal = false)"
+    >
+      <div class="w-full max-w-md rounded-2xl border border-ds-subtle bg-ds-surface shadow-2xl overflow-hidden">
+        <header class="px-5 py-3.5 border-b border-ds-hairline flex items-center justify-between">
+          <div class="flex items-center gap-2">
+            <Layers class="w-4 h-4 text-sky-400" />
+            <h3 class="text-sm font-semibold text-ds-primary">合并为多卷合集</h3>
+          </div>
+          <button
+            type="button"
+            class="p-1 rounded-lg hover:bg-ds-hover text-ds-muted hover:text-ds-primary"
+            :disabled="mergingCollection"
+            @click="showMergeModal = false"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </header>
+        <div class="p-5 space-y-3 text-xs">
+          <p class="text-ds-secondary leading-relaxed">
+            将已选中的 <strong class="font-mono text-ds-primary">{{ store.batchSelectedIds.length }}</strong> 卷合并为书架上的一张卡片，阅读时支持无缝跨卷与精确跳卷。
+            <span class="text-emerald-500">硬盘上的原压缩包完全不会移动或修改。</span>
+          </p>
+          <div class="space-y-1">
+            <label class="text-ds-secondary font-medium">合集卡片标题</label>
+            <input
+              v-model="mergeTitleInput"
+              placeholder="输入合集书名..."
+              class="w-full px-3 py-2 rounded-lg border border-ds-subtle bg-ds-inset text-sm text-ds-primary focus:outline-none focus:border-ds-accent"
+              @keydown.enter.prevent="confirmMergeCollection"
+            />
+          </div>
+        </div>
+        <footer class="px-5 py-3 border-t border-ds-hairline bg-ds-sidebar/50 flex justify-end gap-2">
+          <button
+            type="button"
+            class="px-3.5 py-1.5 rounded-lg text-xs text-ds-secondary hover:bg-ds-hover transition"
+            :disabled="mergingCollection"
+            @click="showMergeModal = false"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="px-4 py-1.5 rounded-lg text-xs font-semibold bg-ds-accent hover:bg-ds-accent-hover text-white disabled:opacity-50 transition"
+            :disabled="mergingCollection || !mergeTitleInput.trim()"
+            @click="confirmMergeCollection"
+          >
+            {{ mergingCollection ? '合并中...' : '确认合并' }}
+          </button>
+        </footer>
+      </div>
+    </div>
 
     <!-- Fullscreen Minimal Comic Reader Overlay -->
     <ComicReader

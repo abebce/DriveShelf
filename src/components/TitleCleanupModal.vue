@@ -4,9 +4,12 @@ import { ArrowRight, CheckCircle2, ShieldCheck, Sparkles, X } from 'lucide-vue-n
 import type { CleanupApplyEntry, CleanupProposal } from '../types'
 
 const props = defineProps<{
+  mediaType?: 'game' | 'comic'
   loadPreview: () => Promise<CleanupProposal[]>
   applyEntries: (entries: CleanupApplyEntry[]) => Promise<number>
 }>()
+
+const isComic = computed(() => props.mediaType === 'comic')
 
 const emit = defineEmits<{
   close: []
@@ -110,10 +113,12 @@ onBeforeUnmount(() => {
             <Sparkles class="w-4 h-4" />
           </div>
           <div class="min-w-0">
-            <h2 class="text-sm font-semibold text-ds-primary">一键整理标题中的评价与缺失社团 Tag</h2>
+            <h2 class="text-sm font-semibold text-ds-primary">
+              {{ isComic ? '一键整理漫画标题与作者 Tag' : '一键整理标题中的评价与缺失社团 Tag' }}
+            </h2>
             <p class="text-xs text-ds-secondary mt-0.5 flex items-center gap-1.5">
               <ShieldCheck class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-              <span>仅更新数据库与侧边记录，绝不修改或重命名硬盘上的任何原文件夹</span>
+              <span>仅更新数据库与侧边记录，绝不修改或重命名硬盘上的任何原文件/压缩包</span>
             </p>
           </div>
         </div>
@@ -140,7 +145,7 @@ onBeforeUnmount(() => {
             含评语拆分 {{ reviewSplitCount }} 项
           </span>
           <span v-if="missingCircleCount > 0" class="text-sky-600 dark:text-sky-400">
-            缺失社团 Tag {{ missingCircleCount }} 项
+            {{ isComic ? `补全作者 Tag ${missingCircleCount} 项` : `缺失社团 Tag ${missingCircleCount} 项` }}
           </span>
         </div>
 
@@ -153,6 +158,7 @@ onBeforeUnmount(() => {
             全选
           </button>
           <button
+            v-if="!isComic"
             type="button"
             class="px-2 py-1 rounded border border-ds-subtle text-[11px] text-ds-secondary hover:text-ds-primary hover:bg-ds-hover transition"
             @click="selectOnlyImportant"
@@ -172,7 +178,7 @@ onBeforeUnmount(() => {
       <!-- Body -->
       <div class="flex-1 overflow-y-auto p-5">
         <div v-if="loading" class="py-16 text-center text-xs text-ds-muted">
-          正在分析游戏库标题与社团标签...
+          {{ isComic ? '正在分析漫画库标题与作者标签...' : '正在分析游戏库标题与社团标签...' }}
         </div>
 
         <div v-else-if="error" class="py-12 text-center text-xs text-rose-500">
@@ -181,7 +187,9 @@ onBeforeUnmount(() => {
 
         <div v-else-if="rows.length === 0" class="py-16 flex flex-col items-center gap-2 text-ds-secondary">
           <CheckCircle2 class="w-10 h-10 text-emerald-500 opacity-80" />
-          <div class="text-sm font-medium text-ds-primary">所有游戏标题与社团标签已很整洁</div>
+          <div class="text-sm font-medium text-ds-primary">
+            {{ isComic ? '所有漫画标题与作者标签已很整洁' : '所有游戏标题与社团标签已很整洁' }}
+          </div>
           <div class="text-xs text-ds-muted">无需额外整理</div>
         </div>
 

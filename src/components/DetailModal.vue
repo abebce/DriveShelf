@@ -4,6 +4,8 @@ import { convertFileSrc } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
+  ArrowDown,
+  ArrowUp,
   BookOpen,
   BookText,
   Check,
@@ -16,6 +18,7 @@ import {
   Gamepad2,
   Headphones,
   ImagePlus,
+  Layers,
   ListVideo,
   MessageSquareText,
   Play,
@@ -23,6 +26,7 @@ import {
   RefreshCw,
   Settings2,
   Tag as TagIcon,
+  Unlink,
   X,
 } from 'lucide-vue-next'
 import StarRating from './StarRating.vue'
@@ -53,12 +57,17 @@ const props = defineProps<{
   localeEmulatorConfigured: boolean
   suppressed?: boolean
   loadExecutables: (itemId: string) => Promise<string[]>
+  loadComicVolumes?: (itemId: string) => Promise<Item[]>
+  loadComicFolderVolumes?: (itemId: string) => Promise<string[]>
 }>()
 
 const emit = defineEmits<{
   close: []
   save: [itemId: string, payload: ItemUpdate, silent?: boolean]
   open: [item: Item]
+  openComicVolume: [item: Item, volumeIndex: number]
+  reorderComicVolumes: [collectionId: string, childIds: string[]]
+  splitComicCollection: [collectionId: string]
   openEpisodes: [item: Item]
   openFolder: [itemId: string]
   regenerateCover: [itemId: string]
@@ -93,6 +102,58 @@ const coverNaturalSize = ref<CoverDimensions | null>(
 const showLaunchSettings = ref(false)
 const exeCandidates = ref<string[]>([])
 const loadingExes = ref(false)
+
+// Comic multi-volume list & management
+const comicVolumes = ref<{ id?: string; title: string }[]>([])
+const loadingVolumes = ref(false)
+const confirmSplit = ref(false)
+const isMultiVolumeComic = computed(
+  () =>
+    props.item.media_type === 'comic' &&
+    (Boolean(props.item.is_collection) || (props.item.volume_count ?? 0) > 1),
+)
+
+async function refreshComicVolumes(item: Item) {
+  comicVolumes.value = []
+  confirmSplit.value = false
+  if (item.media_type !== 'comic') return
+  if (!item.is_collection && (item.volume_count ?? 0) <= 1) return
+  loadingVolumes.value = true
+  try {
+    if (item.is_collection && props.loadComicVolumes) {
+      const children = await props.loadComicVolumes(item.id)
+      comicVolumes.value = children.map((c) => ({ id: c.id, title: c.title }))
+    } else if (props.loadComicFolderVolumes) {
+      const names = await props.loadComicFolderVolumes(item.id)
+      comicVolumes.value = names.map((name) => ({ title: name }))
+    }
+  } finally {
+    loadingVolumes.value = false
+  }
+}
+
+function moveComicVolume(idx: number, delta: -1 | 1) {
+  if (!props.item.is_collection) return
+  const target = idx + delta
+  if (target < 0 || target >= comicVolumes.value.length) return
+  const next = [...comicVolumes.value]
+  const [moved] = next.splice(idx, 1)
+  next.splice(target, 0, moved)
+  comicVolumes.value = next
+  const ids = next.map((v) => v.id).filter((id): id is string => Boolean(id))
+  if (ids.length === next.length) {
+    emit('reorderComicVolumes', props.item.id, ids)
+  }
+}
+
+function handleSplitCollection() {
+  if (!confirmSplit.value) {
+    confirmSplit.value = true
+    return
+  }
+  confirmSplit.value = false
+  emit('splitComicCollection', props.item.id)
+}
 
 const formattedPlayTime = computed(() => formatPlayTime(props.item.play_time_sec))
 
@@ -184,7 +245,11 @@ watch(
 const progressLabel = computed(() => {
   if (props.item.media_type === 'comic') {
     const p = parseComicProgress(props.item.progress_json)
-    return p ? `上次读到：第 ${p.page + 1} / ${p.total} 页` : null
+    if (!p) return null
+    if (isMultiVolumeComic.value && p.volume_index != null) {
+      return `上次读到：第 ${p.volume_index + 1} 卷 · 总第 ${p.page + 1} / ${p.total} 页`
+    }
+    return `上次读到：第 ${p.page + 1} / ${p.total} 页`
   }
   if (props.item.media_type === 'audio') {
     const p = parseAudioProgress(props.item.progress_json)
@@ -242,6 +307,7 @@ watch(
     tagInput.value = ''
     tagDropdownOpen.value = false
     reviewSaveState.value = 'idle'
+    refreshComicVolumes(props.item)
   },
   { immediate: true },
 )
@@ -1009,6 +1075,87 @@ onBeforeUnmount(() => {
             @input="onReviewInput"
             @blur="commitReview(item.id)"
           />
+        </section>
+
+        <!-- Multi-Volume Comic List & Exact Jump Reading -->
+        <section
+          v-if="isMultiVolumeComic"
+          class="rounded-xl border border-ds-hairline bg-ds-inset/60 overflow-hidden"
+        >
+          <div class="px-4 py-3 border-b border-ds-hairline flex items-center justify-between gap-3">
+            <div class="flex items-center gap-2 text-xs font-semibold text-ds-secondary">
+              <Layers class="w-3.5 h-3.5 text-sky-400" />
+              <span>分卷目录（{{ comicVolumes.length || item.volume_count }} 卷）</span>
+              <span v-if="loadingVolumes" class="font-normal text-ds-muted">读取中...</span>
+            </div>
+
+            <button
+              v-if="item.is_collection"
+              type="button"
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium transition"
+              :class="
+                confirmSplit
+                  ? 'border-rose-500/60 bg-rose-500/15 text-rose-500 hover:bg-rose-500/25'
+                  : 'border-ds-subtle text-ds-secondary hover:text-rose-500 hover:border-rose-500/40'
+              "
+              title="将合集拆回独立卡片，不会删除硬盘上的任何文件"
+              @click="handleSplitCollection"
+            >
+              <Unlink class="w-3 h-3" />
+              {{ confirmSplit ? '再次点击确认拆分' : '拆分为独立卡片' }}
+            </button>
+          </div>
+
+          <div v-if="comicVolumes.length > 0" class="divide-y divide-ds-hairline max-h-60 overflow-y-auto">
+            <div
+              v-for="(vol, idx) in comicVolumes"
+              :key="vol.id ?? idx"
+              class="px-4 py-2 flex items-center gap-2 text-xs hover:bg-ds-hover/60 transition group"
+            >
+              <span class="w-12 shrink-0 text-[11px] font-mono text-ds-muted">第 {{ idx + 1 }} 卷</span>
+              <button
+                type="button"
+                class="flex-1 min-w-0 text-left truncate text-ds-primary hover:text-ds-accent transition"
+                :title="`从第 ${idx + 1} 卷开始阅读：${vol.title}`"
+                @click="emit('openComicVolume', item, idx)"
+              >
+                {{ vol.title }}
+              </button>
+
+              <div v-if="item.is_collection" class="flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  class="p-1 rounded hover:bg-ds-surface text-ds-muted hover:text-ds-primary disabled:opacity-25"
+                  :disabled="idx === 0"
+                  title="上移"
+                  @click="moveComicVolume(idx, -1)"
+                >
+                  <ArrowUp class="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  class="p-1 rounded hover:bg-ds-surface text-ds-muted hover:text-ds-primary disabled:opacity-25"
+                  :disabled="idx === comicVolumes.length - 1"
+                  title="下移"
+                  @click="moveComicVolume(idx, 1)"
+                >
+                  <ArrowDown class="w-3 h-3" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                class="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-ds-subtle text-[11px] font-medium text-ds-secondary hover:text-white hover:bg-ds-accent hover:border-ds-accent transition"
+                @click="emit('openComicVolume', item, idx)"
+              >
+                <Play class="w-3 h-3 fill-current" />
+                阅读
+              </button>
+            </div>
+          </div>
+          <div v-else-if="!loadingVolumes" class="px-4 py-4 text-xs text-ds-muted text-center">
+            暂未读取到可用分卷压缩包
+          </div>
         </section>
 
         <!-- Collapsible Launch Settings (Games only, collapsed by default) -->
