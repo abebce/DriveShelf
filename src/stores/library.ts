@@ -1,0 +1,821 @@
+import { defineStore } from 'pinia'
+import { computed, ref } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import type {
+  AppConfig,
+  AudioManifest,
+  AudioProgress,
+  CleanupApplyEntry,
+  CleanupProposal,
+  ComicManifest,
+  ComicProgress,
+  CoverSourceInfo,
+  CropRect,
+  EnvironmentInfo,
+  Item,
+  ItemUpdate,
+  Library,
+  MediaType,
+  NovelManifest,
+  NovelProgress,
+  ScanResult,
+  Tag,
+  TagNamespace,
+  VideoEpisode,
+  VideoManifest,
+  VideoProgress,
+} from '../types'
+import { displayTagFilter, formatTag, normalizeNamespace } from '../utils/format'
+import {
+  parseAudioProgress,
+  parseComicProgress,
+  parseNovelProgress,
+  parseVideoProgress,
+} from '../utils/reader'
+
+export type RatingFilter = 'all' | '5' | '4plus' | 'unrated'
+export type ReviewFilter = 'all' | 'has_review' | 'no_review'
+export type SortOption =
+  | 'manual'
+  | 'updated_desc'
+  | 'rating_desc'
+  | 'recent_open'
+  | 'play_time_desc'
+  | 'title_asc'
+
+export const useLibraryStore = defineStore('library', () => {
+  const envInfo = ref<EnvironmentInfo | null>(null)
+  const config = ref<AppConfig>({
+    video_player_path: '',
+    locale_emulator_path: '',
+    seven_zip_path: '',
+    ffmpeg_path: '',
+    tmdb_api_key: '',
+    write_sidecar: true,
+  })
+  const libraries = ref<Library[]>([])
+  const items = ref<Item[]>([])
+  const tags = ref<Tag[]>([])
+
+  const activeNav = ref<MediaType | 'settings'>('game')
+  const activeVideoCategory = ref<'all' | 'movie' | 'series'>('all')
+  const activeLibraryId = ref<number | null>(null)
+  const searchQuery = ref('')
+  const selectedTagFilters = ref<string[]>([])
+  const ratingFilter = ref<RatingFilter>('all')
+  const reviewFilter = ref<ReviewFilter>('all')
+  const untaggedOnly = ref(false)
+  const sortBy = ref<SortOption>('updated_desc')
+  const viewMode = ref<'grid' | 'list'>('grid')
+
+  const batchMode = ref(false)
+  const batchSelectedIds = ref<string[]>([])
+  const showCleanupModal = ref(false)
+
+  const selectedItemId = ref<string | null>(null)
+  const activeComic = ref<{ manifest: ComicManifest; initialProgress: ComicProgress | null } | null>(
+    null,
+  )
+  const activeAudio = ref<{ manifest: AudioManifest; initialProgress: AudioProgress | null } | null>(
+    null,
+  )
+  const activeVideo = ref<{ manifest: VideoManifest; initialProgress: VideoProgress | null } | null>(
+    null,
+  )
+  const activeNovel = ref<{ manifest: NovelManifest; initialProgress: NovelProgress | null } | null>(
+    null,
+  )
+  const activeCoverCrop = ref<{ itemTitle: string; sourceInfo: CoverSourceInfo } | null>(null)
+  const coverVersion = ref(0)
+  const scanning = ref(false)
+  const loading = ref(false)
+  const toast = ref<{ message: string; type: 'info' | 'error' | 'success' } | null>(null)
+
+  let toastTimer: ReturnType<typeof setTimeout> | null = null
+
+  function showToast(message: string, type: 'info' | 'error' | 'success' = 'info') {
+    toast.value = { message, type }
+    if (toastTimer) clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => {
+      toast.value = null
+    }, 3200)
+  }
+
+  const selectedItem = computed(
+    () => items.value.find((i) => i.id === selectedItemId.value) ?? null,
+  )
+
+  const navCounts = computed<Record<MediaType, number>>(() => {
+    const counts: Record<MediaType, number> = { game: 0, comic: 0, video: 0, audio: 0, novel: 0 }
+    for (const lib of libraries.value) {
+      counts[lib.media_type] = (counts[lib.media_type] ?? 0) + lib.item_count
+    }
+    return counts
+  })
+
+  const groupedTags = computed<Record<TagNamespace, Tag[]>>(() => {
+    const groups: Record<TagNamespace, Tag[]> = {
+      circle: [],
+      series: [],
+      tag: [],
+    }
+    for (const tag of tags.value) {
+      const ns = normalizeNamespace(tag.namespace)
+      groups[ns].push(tag)
+    }
+    for (const ns of ['circle', 'series', 'tag'] as const) {
+      groups[ns].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id)
+    }
+    return groups
+  })
+
+  const hasActiveQuickFilters = computed(
+    () =>
+      ratingFilter.value !== 'all' ||
+      reviewFilter.value !== 'all' ||
+      untaggedOnly.value ||
+      selectedTagFilters.value.length > 0,
+  )
+
+  function clearFilters() {
+    selectedTagFilters.value = []
+    ratingFilter.value = 'all'
+    reviewFilter.value = 'all'
+    untaggedOnly.value = false
+  }
+
+  function switchNav(nav: MediaType | 'settings') {
+    const changed = activeNav.value !== nav
+    activeNav.value = nav
+    activeLibraryId.value = null
+    if (nav === 'video') {
+      activeVideoCategory.value = 'all'
+    }
+    if (changed) {
+      clearFilters()
+      if (nav === 'novel') {
+        sortBy.value = 'manual'
+      } else if (sortBy.value === 'manual' || (nav !== 'game' && sortBy.value === 'play_time_desc')) {
+        sortBy.value = 'updated_desc'
+      }
+      batchMode.value = false
+      batchSelectedIds.value = []
+      selectedItemId.value = null
+    }
+  }
+
+  function toggleBatchMode(force?: boolean) {
+    const next = force ?? !batchMode.value
+    batchMode.value = next
+    if (!next) {
+      batchSelectedIds.value = []
+    }
+  }
+
+  function toggleBatchSelect(itemId: string) {
+    const idx = batchSelectedIds.value.indexOf(itemId)
+    if (idx >= 0) batchSelectedIds.value.splice(idx, 1)
+    else batchSelectedIds.value.push(itemId)
+  }
+
+  function selectAllVisible() {
+    batchSelectedIds.value = items.value.map((i) => i.id)
+  }
+
+  function clearBatchSelection() {
+    batchSelectedIds.value = []
+  }
+
+  let playTimeListening = false
+
+  async function init() {
+    try {
+      if (!playTimeListening) {
+        playTimeListening = true
+        listen<{ item_id: string; play_time_sec: number }>('play-time-updated', (event) => {
+          const { item_id, play_time_sec } = event.payload
+          const target = items.value.find((i) => i.id === item_id)
+          if (target) {
+            target.play_time_sec = play_time_sec
+          }
+        }).catch(() => {})
+      }
+      const [env, cfg, libs] = await Promise.all([
+        invoke<EnvironmentInfo>('get_env_info'),
+        invoke<AppConfig>('get_config'),
+        invoke<Library[]>('list_libraries'),
+      ])
+      envInfo.value = env
+      config.value = cfg
+      libraries.value = libs
+      await refreshAll()
+    } catch (e) {
+      showToast(`初始化失败: ${String(e)}`, 'error')
+    }
+  }
+
+  async function refreshAll() {
+    if (activeNav.value === 'settings') return
+    loading.value = true
+    try {
+      const mediaType = activeNav.value
+      const category =
+        activeNav.value === 'video' && activeVideoCategory.value !== 'all'
+          ? activeVideoCategory.value
+          : undefined
+      const [fetchedItems, fetchedTags, fetchedLibs] = await Promise.all([
+        invoke<Item[]>('query_items', {
+          query: {
+            media_type: mediaType,
+            category,
+            library_id: activeLibraryId.value ?? undefined,
+            search: searchQuery.value.trim() || undefined,
+            tag_filters: selectedTagFilters.value,
+            rating_filter: ratingFilter.value !== 'all' ? ratingFilter.value : undefined,
+            untagged_only: untaggedOnly.value ? true : undefined,
+            review_filter: reviewFilter.value !== 'all' ? reviewFilter.value : undefined,
+            sort_by: sortBy.value,
+            limit: 2000,
+          },
+        }),
+        invoke<Tag[]>('list_tags', { mediaType }),
+        invoke<Library[]>('list_libraries'),
+      ])
+      items.value = fetchedItems
+      tags.value = fetchedTags
+      libraries.value = fetchedLibs
+      // 剔除已不在当前结果集中的多选 ID
+      if (batchSelectedIds.value.length > 0) {
+        const visibleSet = new Set(fetchedItems.map((i) => i.id))
+        batchSelectedIds.value = batchSelectedIds.value.filter((id) => visibleSet.has(id))
+      }
+    } catch (e) {
+      showToast(`加载列表失败: ${String(e)}`, 'error')
+    } finally {
+      loading.value = false
+    }
+  }
+
+  async function scanAll() {
+    if (libraries.value.length === 0) {
+      showToast('请先在「设置」中添加至少一个资源库目录', 'info')
+      activeNav.value = 'settings'
+      return
+    }
+    scanning.value = true
+    try {
+      const results = await invoke<ScanResult[]>('scan_all_libraries')
+      const added = results.reduce((s, r) => s + r.added, 0)
+      const recovered = results.reduce((s, r) => s + r.recovered, 0)
+      const updated = results.reduce((s, r) => s + r.updated, 0)
+      const errs = results.flatMap((r) => r.errors)
+      if (errs.length > 0) {
+        showToast(`扫描完成（新增 ${added} / 找回 ${recovered}），有 ${errs.length} 条警告`, 'error')
+      } else {
+        showToast(`扫描完成：新增 ${added}，更新 ${updated}，找回 ${recovered}`, 'success')
+      }
+      if (added > 0 || updated > 0) {
+        coverVersion.value += 1
+      }
+      await refreshAll()
+    } catch (e) {
+      showToast(`扫描失败: ${String(e)}`, 'error')
+    } finally {
+      scanning.value = false
+    }
+  }
+
+  async function addLibrary(name: string, mediaType: string, absPath: string) {
+    try {
+      await invoke<Library>('add_library', {
+        name,
+        mediaType,
+        absPath,
+        scanMode: 'auto',
+      })
+      showToast(`已添加资源库「${name}」`, 'success')
+      libraries.value = await invoke<Library[]>('list_libraries')
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function removeLibrary(libraryId: number) {
+    try {
+      await invoke('remove_library', { libraryId })
+      if (activeLibraryId.value === libraryId) activeLibraryId.value = null
+      showToast('已移除资源库索引（原文件未删除）', 'success')
+      libraries.value = await invoke<Library[]>('list_libraries')
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function saveConfig(next: AppConfig) {
+    try {
+      config.value = await invoke<AppConfig>('save_config', { config: next })
+      envInfo.value = await invoke<EnvironmentInfo>('get_env_info')
+      showToast('设置已保存', 'success')
+    } catch (e) {
+      showToast(`保存失败: ${String(e)}`, 'error')
+    }
+  }
+
+  async function updateItem(itemId: string, update: ItemUpdate, opts?: { silent?: boolean }) {
+    try {
+      const updated = await invoke<Item>('update_item', { itemId, update })
+      const idx = items.value.findIndex((i) => i.id === itemId)
+      if (idx >= 0) items.value[idx] = updated
+      if (!opts?.silent) {
+        showToast('已保存', 'success')
+      }
+      return updated
+    } catch (e) {
+      showToast(`更新失败: ${String(e)}`, 'error')
+      return null
+    }
+  }
+
+  async function launchItem(itemId: string) {
+    try {
+      await invoke('launch_item', { itemId })
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function listGameExecutables(itemId: string): Promise<string[]> {
+    try {
+      return await invoke<string[]>('list_game_executables', { itemId })
+    } catch {
+      return []
+    }
+  }
+
+  async function openComic(item: Item) {
+    try {
+      const manifest = await invoke<ComicManifest>('get_comic_pages', { itemId: item.id })
+      activeComic.value = {
+        manifest,
+        initialProgress: parseComicProgress(item.progress_json),
+      }
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function openAudio(item: Item) {
+    try {
+      const manifest = await invoke<AudioManifest>('get_audio_tracks', { itemId: item.id })
+      if (manifest.tracks.length === 0) {
+        showToast('该目录中未找到可播放的音频文件', 'error')
+        return
+      }
+      activeAudio.value = {
+        manifest,
+        initialProgress: parseAudioProgress(item.progress_json),
+      }
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function openVideoEpisodes(item: Item) {
+    try {
+      const manifest = await invoke<VideoManifest>('get_video_episodes', { itemId: item.id })
+      if (manifest.episodes.length === 0) {
+        showToast('该目录中未找到可播放的视频文件', 'error')
+        return
+      }
+      activeVideo.value = {
+        manifest,
+        initialProgress: parseVideoProgress(item.progress_json),
+      }
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function playVideoEpisode(itemId: string, ep: VideoEpisode, total: number) {
+    try {
+      await invoke('play_video_episode', {
+        itemId,
+        episodeIndex: ep.index,
+        totalEpisodes: total,
+        label: ep.label,
+        absPath: ep.abs_path,
+      })
+      const target = items.value.find((i) => i.id === itemId)
+      if (target) {
+        target.progress_json = JSON.stringify({ episode: ep.index, total, label: ep.label })
+        target.play_count += 1
+      }
+      if (activeVideo.value && activeVideo.value.manifest.item_id === itemId) {
+        activeVideo.value.initialProgress = { episode: ep.index, total, label: ep.label }
+      }
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function openNovel(item: Item) {
+    try {
+      const manifest = await invoke<NovelManifest>('open_novel', { itemId: item.id })
+      activeNovel.value = {
+        manifest,
+        initialProgress: parseNovelProgress(item.progress_json),
+      }
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function openItem(item: Item) {
+    if (item.media_type === 'comic') {
+      await openComic(item)
+    } else if (item.media_type === 'audio') {
+      await openAudio(item)
+    } else if (item.media_type === 'novel') {
+      await openNovel(item)
+    } else if (item.media_type === 'video' && (item.category === 'series' || item.file_count > 1)) {
+      await openVideoEpisodes(item)
+    } else {
+      await launchItem(item.id)
+    }
+  }
+
+  async function createTag(rawTag: string) {
+    const clean = rawTag.trim()
+    if (!clean) return
+    try {
+      const created = await invoke<Tag>('create_tag', { rawTag: clean })
+      showToast(`已新建「${created.name}」`, 'success')
+      await refreshAll()
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function renameTag(tagId: number, newRawName: string, oldRawLabel?: string) {
+    const clean = newRawName.trim()
+    if (!clean) return false
+    try {
+      const updated = await invoke<Tag>('rename_tag', { tagId, newName: clean })
+      if (oldRawLabel) {
+        const fIdx = selectedTagFilters.value.indexOf(oldRawLabel)
+        if (fIdx >= 0) {
+          selectedTagFilters.value.splice(fIdx, 1, formatTag(updated))
+        }
+      }
+      showToast(`已重命名为「${updated.name}」`, 'success')
+      await refreshAll()
+      return true
+    } catch (e) {
+      showToast(String(e), 'error')
+      return false
+    }
+  }
+
+  async function mergeTags(sourceTagId: number, targetTagId: number, sourceRawLabel?: string) {
+    try {
+      const target = await invoke<Tag>('merge_tags', { sourceTagId, targetTagId })
+      if (sourceRawLabel) {
+        const fIdx = selectedTagFilters.value.indexOf(sourceRawLabel)
+        if (fIdx >= 0) {
+          const targetLabel = formatTag(target)
+          selectedTagFilters.value.splice(fIdx, 1)
+          if (!selectedTagFilters.value.includes(targetLabel)) {
+            selectedTagFilters.value.push(targetLabel)
+          }
+        }
+      }
+      showToast(`已合并到「${target.name}」`, 'success')
+      await refreshAll()
+      return true
+    } catch (e) {
+      showToast(String(e), 'error')
+      return false
+    }
+  }
+
+  async function deleteTag(tagId: number, tagLabel: string) {
+    try {
+      await invoke('delete_tag', { tagId })
+      const fIdx = selectedTagFilters.value.indexOf(tagLabel)
+      if (fIdx >= 0) selectedTagFilters.value.splice(fIdx, 1)
+      showToast('已删除标签并同步侧边文件', 'success')
+      await refreshAll()
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function reorderTags(namespace: TagNamespace, orderedTagIds: number[]) {
+    // 乐观更新本地顺序，拖拽松手零延迟
+    const orderMap = new Map<number, number>()
+    orderedTagIds.forEach((id, idx) => orderMap.set(id, idx + 1))
+    tags.value = tags.value.map((t) => {
+      if (normalizeNamespace(t.namespace) === namespace && orderMap.has(t.id)) {
+        return { ...t, sort_order: orderMap.get(t.id)! }
+      }
+      return t
+    })
+    try {
+      await invoke('reorder_tags', { namespace, tagIds: orderedTagIds })
+      // 同步刷新条目的 Tag 展示顺序
+      await refreshAll()
+    } catch (e) {
+      showToast(`保存排序失败: ${String(e)}`, 'error')
+      await refreshAll()
+    }
+  }
+
+  async function reorderItems(mediaType: MediaType, orderedIds: string[]) {
+    if (orderedIds.length === 0) return
+    const orderMap = new Map<string, number>()
+    orderedIds.forEach((id, idx) => orderMap.set(id, idx))
+    items.value = [...items.value].sort((a, b) => {
+      const ia = orderMap.get(a.id) ?? Number.MAX_SAFE_INTEGER
+      const ib = orderMap.get(b.id) ?? Number.MAX_SAFE_INTEGER
+      return ia - ib
+    })
+    if (sortBy.value !== 'manual') {
+      sortBy.value = 'manual'
+    }
+    try {
+      await invoke('reorder_items', { mediaType, itemIds: orderedIds })
+    } catch (e) {
+      showToast(`保存排序失败: ${String(e)}`, 'error')
+      await refreshAll()
+    }
+  }
+
+  async function batchUpdateTags(rawTag: string, mode: 'add' | 'remove') {
+    const clean = rawTag.trim()
+    if (!clean || batchSelectedIds.value.length === 0) return false
+    try {
+      const count = await invoke<number>('batch_update_item_tags', {
+        itemIds: [...batchSelectedIds.value],
+        rawTag: clean,
+        mode,
+      })
+      showToast(
+        mode === 'add'
+          ? `已为 ${count} 项添加标签`
+          : `已从 ${count} 项移除标签`,
+        'success',
+      )
+      await refreshAll()
+      return true
+    } catch (e) {
+      showToast(String(e), 'error')
+      return false
+    }
+  }
+
+  async function toggleItemTag(itemId: string, rawTag: string) {
+    const clean = rawTag.trim()
+    if (!clean) return
+    try {
+      const updated = await invoke<Item>('toggle_item_tag', { itemId, rawTag: clean })
+      const idx = items.value.findIndex((i) => i.id === itemId)
+      if (idx >= 0) items.value[idx] = updated
+      // 同步刷新左侧 Tag 计数，但不闪烁列表
+      const mediaType = activeNav.value === 'settings' ? null : activeNav.value
+      tags.value = await invoke<Tag[]>('list_tags', { mediaType })
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function setItemRating(itemId: string, rating: number | null) {
+    const target = items.value.find((i) => i.id === itemId)
+    if (target) target.rating = rating
+    try {
+      const updated = await invoke<Item>('set_item_rating', { itemId, rating })
+      const idx = items.value.findIndex((i) => i.id === itemId)
+      if (idx >= 0) items.value[idx] = updated
+    } catch (e) {
+      showToast(`评分保存失败: ${String(e)}`, 'error')
+      await refreshAll()
+    }
+  }
+
+  async function saveItemProgress(
+    itemId: string,
+    progress: ComicProgress | AudioProgress | NovelProgress,
+  ) {
+    const progressJson = JSON.stringify(progress)
+    const target = items.value.find((i) => i.id === itemId)
+    if (target) target.progress_json = progressJson
+    try {
+      await invoke('save_item_progress', { itemId, progressJson })
+    } catch (e) {
+      showToast(`保存进度失败: ${String(e)}`, 'error')
+    }
+  }
+
+  async function regenerateCover(itemId: string) {
+    try {
+      const updated = await invoke<Item>('regenerate_cover', { itemId })
+      const idx = items.value.findIndex((i) => i.id === itemId)
+      if (idx >= 0) items.value[idx] = updated
+      coverVersion.value += 1
+      showToast('封面已提取并更新', 'success')
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function setItemCoverFromFile(itemId: string, imagePath: string) {
+    try {
+      const updated = await invoke<Item>('set_item_cover_from_file', { itemId, imagePath })
+      const idx = items.value.findIndex((i) => i.id === itemId)
+      if (idx >= 0) items.value[idx] = updated
+      coverVersion.value += 1
+      showToast('封面已更新', 'success')
+      return true
+    } catch (e) {
+      showToast(String(e), 'error')
+      return false
+    }
+  }
+
+  async function setItemCoverFromBytes(itemId: string, bytes: Uint8Array) {
+    try {
+      const updated = await invoke<Item>('set_item_cover_from_bytes', {
+        itemId,
+        bytes: Array.from(bytes),
+      })
+      const idx = items.value.findIndex((i) => i.id === itemId)
+      if (idx >= 0) items.value[idx] = updated
+      coverVersion.value += 1
+      showToast('封面已更新', 'success')
+      return true
+    } catch (e) {
+      showToast(String(e), 'error')
+      return false
+    }
+  }
+
+  async function openCoverCrop(item: Item) {
+    try {
+      const sourceInfo = await invoke<CoverSourceInfo>('get_cover_source_info', { itemId: item.id })
+      if (!sourceInfo.source_abs) {
+        showToast('未找到可供裁剪的封面原图', 'error')
+        return
+      }
+      activeCoverCrop.value = { itemTitle: item.title, sourceInfo }
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function applyCoverCrop(itemId: string, crop: CropRect | null) {
+    try {
+      const updated = await invoke<Item>('apply_cover_crop', { itemId, crop })
+      const idx = items.value.findIndex((i) => i.id === itemId)
+      if (idx >= 0) items.value[idx] = updated
+      coverVersion.value += 1
+      activeCoverCrop.value = null
+      showToast(crop ? '封面裁剪已保存' : '已恢复未裁剪原图', 'success')
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function autoCropCover(itemId: string) {
+    try {
+      const updated = await invoke<Item>('auto_crop_cover', { itemId })
+      const idx = items.value.findIndex((i) => i.id === itemId)
+      if (idx >= 0) items.value[idx] = updated
+      coverVersion.value += 1
+      activeCoverCrop.value = null
+      showToast('已重新自动优化封面', 'success')
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function previewTitleCleanup(): Promise<CleanupProposal[]> {
+    return await invoke<CleanupProposal[]>('preview_title_cleanup')
+  }
+
+  async function applyTitleCleanup(entries: CleanupApplyEntry[]): Promise<number> {
+    const count = await invoke<number>('apply_title_cleanup', { entries })
+    showToast(`已整理 ${count} 项标题与评价（未改动任何硬盘文件）`, 'success')
+    await refreshAll()
+    return count
+  }
+
+  async function openExternalFile(absPath: string) {
+    try {
+      await invoke('open_external_file', { absPath })
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function openFolder(itemId: string) {
+    try {
+      await invoke('open_item_folder', { itemId })
+    } catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  function toggleTagFilter(tagStr: string) {
+    const idx = selectedTagFilters.value.indexOf(tagStr)
+    if (idx >= 0) {
+      selectedTagFilters.value.splice(idx, 1)
+    } else {
+      const { namespace } = displayTagFilter(tagStr)
+      if (namespace === 'circle') {
+        selectedTagFilters.value = selectedTagFilters.value.filter(
+          (raw) => displayTagFilter(raw).namespace !== 'circle',
+        )
+      }
+      selectedTagFilters.value.push(tagStr)
+    }
+    refreshAll()
+  }
+
+  return {
+    envInfo,
+    config,
+    libraries,
+    items,
+    tags,
+    groupedTags,
+    navCounts,
+    activeNav,
+    activeVideoCategory,
+    activeLibraryId,
+    searchQuery,
+    selectedTagFilters,
+    ratingFilter,
+    reviewFilter,
+    untaggedOnly,
+    hasActiveQuickFilters,
+    sortBy,
+    viewMode,
+    batchMode,
+    batchSelectedIds,
+    showCleanupModal,
+    selectedItemId,
+    selectedItem,
+    activeComic,
+    activeAudio,
+    activeVideo,
+    activeNovel,
+    activeCoverCrop,
+    coverVersion,
+    scanning,
+    loading,
+    toast,
+    clearFilters,
+    switchNav,
+    toggleBatchMode,
+    toggleBatchSelect,
+    selectAllVisible,
+    clearBatchSelection,
+    init,
+    refreshAll,
+    scanAll,
+    addLibrary,
+    removeLibrary,
+    saveConfig,
+    updateItem,
+    launchItem,
+    listGameExecutables,
+    openComic,
+    openAudio,
+    openNovel,
+    openVideoEpisodes,
+    playVideoEpisode,
+    openItem,
+    createTag,
+    renameTag,
+    mergeTags,
+    deleteTag,
+    reorderTags,
+    reorderItems,
+    batchUpdateTags,
+    toggleItemTag,
+    setItemRating,
+    saveItemProgress,
+    regenerateCover,
+    setItemCoverFromFile,
+    setItemCoverFromBytes,
+    openCoverCrop,
+    applyCoverCrop,
+    autoCropCover,
+    previewTitleCleanup,
+    applyTitleCleanup,
+    openExternalFile,
+    openFolder,
+    toggleTagFilter,
+    showToast,
+  }
+})
