@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
-import { FolderOpen, FolderPlus, Save, Sparkles, Trash2 } from 'lucide-vue-next'
+import { FolderOpen, FolderPlus, Layers, RefreshCw, Save, Trash2 } from 'lucide-vue-next'
 import { useLibraryStore } from '../stores/library'
 import type { AppConfig, MediaType } from '../types'
 import { MEDIA_LABELS } from '../utils/format'
@@ -85,24 +85,35 @@ async function handleAddLib() {
       </div>
     </section>
 
-    <!-- Non-Destructive Title & Review Cleanup Tool -->
+    <!-- Data Maintenance Note -->
     <section class="space-y-2.5">
       <h2 class="text-sm font-semibold text-ds-primary">数据整理工具</h2>
       <div class="rounded-xl border border-ds-hairline bg-ds-surface p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div class="space-y-1">
-          <div class="text-sm font-medium text-ds-primary">一键整理标题中的个人评价与缺失社团 Tag</div>
+          <div class="text-sm font-medium text-ds-primary">自动标题/评价/作者整理已合并到顶部「刷新」</div>
           <p class="text-xs text-ds-secondary leading-relaxed">
-            自动识别游戏名称中手写的评价语与 <code>#社团</code> 前缀，预览确认后拆入「我的评价」并补全社团标签。仅更新数据库与侧边文件，<strong>绝不重命名或改动硬盘原文件夹</strong>。
+            每次点击顶部「刷新」会自动识别游戏评语与 <code>#社团</code>、漫画开头 <code>[作者]</code> 并清理标题与补全标签；全程仅更新数据库与侧边文件，<strong>绝不重命名或改动硬盘原文件</strong>。
           </p>
         </div>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-ds-accent hover:bg-ds-accent-hover text-white text-xs font-semibold shrink-0 transition"
-          @click="store.showCleanupModal = true"
-        >
-          <Sparkles class="w-3.5 h-3.5" />
-          预览整理建议
-        </button>
+        <div class="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-300 hover:bg-sky-500/20 text-xs font-medium transition"
+            @click="store.showVolumeGroupModal = true"
+          >
+            <Layers class="w-3.5 h-3.5" />
+            识别漫画分卷
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-ds-accent hover:bg-ds-accent-hover text-white text-xs font-semibold disabled:opacity-55 transition"
+            :disabled="store.scanning"
+            @click="store.scanAll"
+          >
+            <RefreshCw class="w-3.5 h-3.5" :class="store.scanning ? 'animate-spin' : ''" />
+            立即刷新
+          </button>
+        </div>
       </div>
     </section>
 

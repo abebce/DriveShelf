@@ -2,10 +2,10 @@ use crate::cover_crop;
 use crate::db;
 use crate::media::{self, ComicCache};
 use crate::models::{
-    AppConfig, AudioManifest, CleanupApplyEntry, CleanupProposal, ComicManifest, CoverCropMeta,
-    CoverSourceInfo, CropRect, EnvironmentInfo, Item, ItemQuery, ItemUpdate, Library,
-    NovelChapterContent, NovelManifest, NovelSearchHit, ScanResult, SidecarMeta, Tag,
-    VideoManifest,
+    AppConfig, AudioManifest, CleanupApplyEntry, CleanupProposal, ComicManifest,
+    ComicVolumeGroupApplyEntry, ComicVolumeGroupProposal, CoverCropMeta, CoverSourceInfo,
+    CropRect, EnvironmentInfo, Item, ItemQuery, ItemUpdate, Library, NovelChapterContent,
+    NovelManifest, NovelSearchHit, ScanResult, SidecarMeta, Tag, VideoManifest,
 };
 use crate::novel::{self, NovelCache};
 use crate::portable::AppPaths;
@@ -799,18 +799,107 @@ pub fn list_comic_folder_volumes(
     Ok(names)
 }
 
+fn refresh_comic_cover_from_first_volume(
+    conn: &Connection,
+    paths: &AppPaths,
+    item_id: &str,
+    force: bool,
+) -> Result<bool, String> {
+    let raw_backup = paths.covers_raw_dir.join(format!("{item_id}.webp"));
+    if !force && raw_backup.is_file() {
+        return Ok(false);
+    }
+    let item = db::get_item(conn, paths, item_id)?;
+    if item.media_type != "comic" {
+        return Ok(false);
+    }
+
+    let extracted = if item.is_collection {
+        let first = db::get_collection_volumes(conn, paths, &item.id)?
+            .into_iter()
+            .next();
+        if let Some(ch) = first {
+            let abs = resolve_item_abs(paths, &ch).ok();
+            let ch_order = db::get_item_volume_order(conn, &ch.id).unwrap_or_default();
+            let from_src = abs.and_then(|p| {
+                scanner::extract_cover_for_item_with_order(
+                    &p,
+                    "comic",
+                    p.is_file(),
+                    &item.id,
+                    paths,
+                    None,
+                    &ch_order,
+                )
+            });
+            from_src.or_else(|| {
+                let src_rel = ch.cover_rel.as_deref()?;
+                let src_path = paths.covers_dir.join(src_rel);
+                if !src_path.is_file() {
+                    return None;
+                }
+                let dst_rel = format!("{}.webp", item.id);
+                let dst_path = paths.covers_dir.join(&dst_rel);
+                fs::copy(&src_path, &dst_path)
+                    .ok()
+                    .map(|_| (dst_rel, ch.cover_crop_json.clone()))
+            })
+        } else {
+            None
+        }
+    } else {
+        let abs = resolve_item_abs(paths, &item)?;
+        let order = db::get_item_volume_order(conn, &item.id).unwrap_or_default();
+        scanner::extract_cover_for_item_with_order(
+            &abs,
+            "comic",
+            abs.is_file(),
+            &item.id,
+            paths,
+            None,
+            &order,
+        )
+    };
+
+    let Some((cover_rel, crop_json)) = extracted else {
+        return Ok(false);
+    };
+    if force && raw_backup.exists() {
+        let _ = fs::remove_file(&raw_backup);
+    }
+    db::update_item_cover_with_crop(conn, item_id, Some(&cover_rel), crop_json.as_deref())?;
+    Ok(true)
+}
+
 #[tauri::command]
 pub fn reorder_comic_folder_volumes(
     state: State<'_, AppState>,
     item_id: String,
     volume_names: Vec<String>,
-) -> Result<(), String> {
+) -> Result<Item, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let prev_order = db::get_item_volume_order(&conn, &item_id).unwrap_or_default();
+    let item_before = db::get_item(&conn, &state.paths, &item_id)?;
+    let prev_first = prev_order.first().cloned().or_else(|| {
+        resolve_item_abs(&state.paths, &item_before)
+            .ok()
+            .and_then(|abs| {
+                scanner::find_folder_comic_archives(&abs)
+                    .first()
+                    .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string()))
+            })
+    });
+
     db::set_item_volume_order(&conn, &item_id, &volume_names)?;
     if let Ok(mut cache) = state.comic_cache.lock() {
         cache.entries.remove(&item_id);
     }
-    Ok(())
+
+    let next_first = volume_names.first().cloned();
+    if next_first != prev_first {
+        let _ = refresh_comic_cover_from_first_volume(&conn, &state.paths, &item_id, false);
+    }
+    db::get_item(&conn, &state.paths, &item_id)
 }
 
 #[tauri::command]
@@ -818,13 +907,149 @@ pub fn reorder_collection_volumes(
     state: State<'_, AppState>,
     collection_id: String,
     child_ids: Vec<String>,
-) -> Result<(), String> {
+) -> Result<Item, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let prev_first = db::get_collection_volumes(&conn, &state.paths, &collection_id)?
+        .into_iter()
+        .next()
+        .map(|v| v.id);
+
     db::reorder_collection_volumes(&conn, &collection_id, &child_ids)?;
     if let Ok(mut cache) = state.comic_cache.lock() {
         cache.entries.remove(&collection_id);
     }
-    Ok(())
+
+    let next_first = db::get_collection_volumes(&conn, &state.paths, &collection_id)?
+        .into_iter()
+        .next()
+        .map(|v| v.id);
+    if next_first != prev_first {
+        let _ = refresh_comic_cover_from_first_volume(&conn, &state.paths, &collection_id, false);
+    }
+    db::get_item(&conn, &state.paths, &collection_id)
+}
+
+#[tauri::command]
+pub fn append_comic_volumes_to_collection(
+    state: State<'_, AppState>,
+    collection_id: String,
+    item_ids: Vec<String>,
+) -> Result<Item, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let updated =
+        db::append_comic_volumes_to_collection(&conn, &state.paths, &collection_id, &item_ids)?;
+    if let Ok(mut cache) = state.comic_cache.lock() {
+        cache.entries.remove(&collection_id);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn remove_volume_from_collection(
+    state: State<'_, AppState>,
+    collection_id: String,
+    child_id: String,
+) -> Result<Option<Item>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let prev_first = db::get_collection_volumes(&conn, &state.paths, &collection_id)?
+        .into_iter()
+        .next()
+        .map(|v| v.id);
+    let result =
+        db::remove_volume_from_collection(&conn, &state.paths, &collection_id, &child_id)?;
+    if let Ok(mut cache) = state.comic_cache.lock() {
+        cache.entries.remove(&collection_id);
+    }
+    if result.is_some() && prev_first.as_deref() == Some(child_id.as_str()) {
+        let _ = refresh_comic_cover_from_first_volume(&conn, &state.paths, &collection_id, false);
+        return db::get_item(&conn, &state.paths, &collection_id).map(Some);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn preview_comic_volume_groups(
+    state: State<'_, AppState>,
+) -> Result<Vec<ComicVolumeGroupProposal>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let items = db::query_items(
+        &conn,
+        &state.paths,
+        &ItemQuery {
+            media_type: Some("comic".to_string()),
+            sort_by: Some("title_asc".to_string()),
+            limit: Some(5000),
+            ..Default::default()
+        },
+    )?;
+    let mut collection_children = std::collections::HashMap::new();
+    for it in &items {
+        if it.is_collection {
+            if let Ok(vols) = db::get_collection_volumes(&conn, &state.paths, &it.id) {
+                collection_children.insert(it.id.clone(), vols);
+            }
+        }
+    }
+    Ok(scanner::suggest_comic_volume_groups(
+        &items,
+        &collection_children,
+    ))
+}
+
+#[tauri::command]
+pub fn apply_comic_volume_groups(
+    state: State<'_, AppState>,
+    entries: Vec<ComicVolumeGroupApplyEntry>,
+) -> Result<usize, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let mut applied = 0usize;
+    let mut cache = state.comic_cache.lock().ok();
+    for entry in entries {
+        if entry.item_ids.is_empty() {
+            continue;
+        }
+        let target_id = if let Some(col_id) = entry.existing_collection_id.as_deref() {
+            let updated = db::append_comic_volumes_to_collection(
+                &conn,
+                &state.paths,
+                col_id,
+                &entry.item_ids,
+            )?;
+            if let Some(c) = cache.as_mut() {
+                c.entries.remove(&updated.id);
+            }
+            updated.id
+        } else {
+            if entry.item_ids.len() < 2 {
+                continue;
+            }
+            let created = db::create_comic_collection(
+                &conn,
+                &state.paths,
+                &entry.item_ids,
+                &entry.title,
+            )?;
+            if let Some(c) = cache.as_mut() {
+                c.entries.remove(&created.id);
+            }
+            created.id
+        };
+        if let Some(author) = entry
+            .author_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = db::batch_update_item_tags(
+                &conn,
+                &[target_id],
+                &format!("circle:{author}"),
+                "add",
+            );
+        }
+        applied += 1;
+    }
+    Ok(applied)
 }
 
 #[tauri::command]
@@ -915,15 +1140,13 @@ pub fn regenerate_cover(state: State<'_, AppState>, item_id: String) -> Result<I
     let ffmpeg = media::resolve_ffmpeg(&cfg.ffmpeg_path, &state.paths.tools_dir);
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let item = db::get_item(&conn, &state.paths, &item_id)?;
-    let source_item = if item.is_collection {
-        db::get_collection_volumes(&conn, &state.paths, &item.id)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| "该合集下没有可用分卷".to_string())?
-    } else {
-        item.clone()
-    };
-    let abs = resolve_item_abs(&state.paths, &source_item)?;
+    if item.media_type == "comic" {
+        if !refresh_comic_cover_from_first_volume(&conn, &state.paths, &item_id, true)? {
+            return Err("未能从分卷目录的第 1 卷提取到封面图".to_string());
+        }
+        return db::get_item(&conn, &state.paths, &item_id);
+    }
+    let abs = resolve_item_abs(&state.paths, &item)?;
     let is_file = abs.is_file();
     let (cover_rel, crop_json) = scanner::extract_cover_for_item(
         &abs,
@@ -1000,12 +1223,36 @@ fn set_item_cover_bytes_inner(
     db::get_item(&conn, &state.paths, item_id)
 }
 
-fn resolve_raw_cover_source(paths: &AppPaths, item: &Item) -> (Option<PathBuf>, bool) {
+fn resolve_raw_cover_source(
+    conn: &Connection,
+    paths: &AppPaths,
+    item: &Item,
+) -> (Option<PathBuf>, bool) {
     let raw_backup = paths.covers_raw_dir.join(format!("{}.webp", item.id));
     if raw_backup.is_file() {
         return (Some(raw_backup), true);
     }
-    if let Ok(abs) = resolve_item_abs(paths, item) {
+    if item.media_type == "comic" {
+        let target_item = if item.is_collection {
+            db::get_collection_volumes(conn, paths, &item.id)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+        } else {
+            Some(item.clone())
+        };
+        if let Some(t) = target_item {
+            if let Ok(abs) = resolve_item_abs(paths, &t) {
+                if abs.is_dir() {
+                    let archives = scanner::find_folder_comic_archives(&abs);
+                    if archives.len() < 2 {
+                        if let Some(folder_img) = scanner::find_folder_cover(&abs) {
+                            return (Some(folder_img), true);
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Ok(abs) = resolve_item_abs(paths, item) {
         if abs.is_dir() {
             if let Some(folder_img) = scanner::find_folder_cover(&abs) {
                 return (Some(folder_img), true);
@@ -1021,24 +1268,54 @@ fn resolve_raw_cover_source(paths: &AppPaths, item: &Item) -> (Option<PathBuf>, 
     (None, false)
 }
 
-fn load_raw_cover_image(paths: &AppPaths, item: &Item) -> Result<image::DynamicImage, String> {
-    let (source_path, _) = resolve_raw_cover_source(paths, item);
-    if let Some(p) = source_path {
-        let bytes = fs::read(&p).map_err(|e| format!("读取原图失败: {e}"))?;
+fn load_raw_cover_image(
+    conn: &Connection,
+    paths: &AppPaths,
+    item: &Item,
+) -> Result<image::DynamicImage, String> {
+    let raw_backup = paths.covers_raw_dir.join(format!("{}.webp", item.id));
+    if raw_backup.is_file() {
+        let bytes = fs::read(&raw_backup).map_err(|e| format!("读取原图失败: {e}"))?;
         return image::load_from_memory(&bytes).map_err(|e| format!("解码原图失败: {e}"));
     }
-    if let Ok(abs) = resolve_item_abs(paths, item) {
-        if abs.is_file() {
-            if let Some(bytes) = scanner::extract_zip_first_image(&abs) {
-                return image::load_from_memory(&bytes).map_err(|e| format!("解码压缩包封面失败: {e}"));
-            }
-        } else if item.media_type == "comic" {
-            if let Some(first_arc) = scanner::find_folder_comic_archives(&abs).first() {
-                if let Some(bytes) = scanner::extract_zip_first_image(first_arc) {
-                    return image::load_from_memory(&bytes).map_err(|e| format!("解码压缩包封面失败: {e}"));
+
+    if item.media_type == "comic" {
+        let target = if item.is_collection {
+            db::get_collection_volumes(conn, paths, &item.id)?
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| item.clone())
+        } else {
+            item.clone()
+        };
+        if let Ok(abs) = resolve_item_abs(paths, &target) {
+            if abs.is_file() {
+                if let Some(bytes) = scanner::extract_zip_first_image(&abs) {
+                    return image::load_from_memory(&bytes)
+                        .map_err(|e| format!("解码压缩包封面失败: {e}"));
+                }
+            } else {
+                let mut archives = scanner::find_folder_comic_archives(&abs);
+                if archives.len() >= 2 {
+                    let order = db::get_item_volume_order(conn, &target.id).unwrap_or_default();
+                    media::apply_custom_volume_order(&mut archives, &order, |p| {
+                        p.file_stem().and_then(|s| s.to_str()).unwrap_or("")
+                    });
+                }
+                if let Some(first_arc) = archives.first() {
+                    if let Some(bytes) = scanner::extract_zip_first_image(first_arc) {
+                        return image::load_from_memory(&bytes)
+                            .map_err(|e| format!("解码压缩包封面失败: {e}"));
+                    }
                 }
             }
         }
+    }
+
+    let (source_path, _) = resolve_raw_cover_source(conn, paths, item);
+    if let Some(p) = source_path {
+        let bytes = fs::read(&p).map_err(|e| format!("读取原图失败: {e}"))?;
+        return image::load_from_memory(&bytes).map_err(|e| format!("解码原图失败: {e}"));
     }
     Err("未找到可供裁剪的封面原图".to_string())
 }
@@ -1050,7 +1327,7 @@ pub fn get_cover_source_info(
 ) -> Result<CoverSourceInfo, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let item = db::get_item(&conn, &state.paths, &item_id)?;
-    let (source_path, has_raw_source) = resolve_raw_cover_source(&state.paths, &item);
+    let (source_path, has_raw_source) = resolve_raw_cover_source(&conn, &state.paths, &item);
     Ok(CoverSourceInfo {
         item_id: item.id,
         source_abs: source_path.map(|p| p.to_string_lossy().into_owned()),
@@ -1068,7 +1345,7 @@ pub fn apply_cover_crop(
 ) -> Result<Item, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let item = db::get_item(&conn, &state.paths, &item_id)?;
-    let raw_img = load_raw_cover_image(&state.paths, &item)?;
+    let raw_img = load_raw_cover_image(&conn, &state.paths, &item)?;
 
     let rel = format!("{item_id}.webp");
     let out = state.paths.covers_dir.join(&rel);
@@ -1104,7 +1381,7 @@ pub fn apply_cover_crop(
 pub fn auto_crop_cover(state: State<'_, AppState>, item_id: String) -> Result<Item, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let item = db::get_item(&conn, &state.paths, &item_id)?;
-    let raw_img = load_raw_cover_image(&state.paths, &item)?;
+    let raw_img = load_raw_cover_image(&conn, &state.paths, &item)?;
     let target_ratio = cover_crop::target_ratio_for_media(&item.media_type);
     let (processed, crop_meta) = cover_crop::analyze_and_auto_crop(&raw_img, target_ratio);
     let rel = format!("{item_id}.webp");

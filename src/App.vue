@@ -22,7 +22,6 @@ import {
   RefreshCw,
   Search,
   Settings,
-  Sparkles,
   Star,
   Sun,
   Tv,
@@ -30,13 +29,14 @@ import {
 } from 'lucide-vue-next'
 import AudioPlayerBar from './components/AudioPlayerBar.vue'
 import ComicReader from './components/ComicReader.vue'
+import ComicTabBar from './components/ComicTabBar.vue'
+import ComicVolumeGroupModal from './components/ComicVolumeGroupModal.vue'
 import CoverCropModal from './components/CoverCropModal.vue'
 import DetailModal from './components/DetailModal.vue'
 import NovelReader from './components/NovelReader.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import StarRating from './components/StarRating.vue'
 import TagSidebar from './components/TagSidebar.vue'
-import TitleCleanupModal from './components/TitleCleanupModal.vue'
 import VideoEpisodesModal from './components/VideoEpisodesModal.vue'
 import { useLibraryStore, type RatingFilter, type ReviewFilter } from './stores/library'
 import type { Item, ItemUpdate, MediaType, TagNamespace } from './types'
@@ -171,6 +171,7 @@ const navItems = [
 ] as const
 
 const batchSelectedSet = computed(() => new Set(store.batchSelectedIds))
+const openComicTabIds = computed(() => new Set(store.comicTabs.map((t) => t.id)))
 
 const batchTagNsLabel = computed(() => {
   if (batchTagNs.value === 'circle') return '社团/作者'
@@ -662,15 +663,16 @@ function videoEpisodeCountBadge(item: Item): string | null {
               </button>
             </div>
 
-            <!-- Scan Update -->
+            <!-- Refresh (Scan + Auto Title/Review/Author Cleanup) -->
             <button
               type="button"
               class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-ds-accent hover:bg-ds-accent-hover text-white text-xs font-medium disabled:opacity-55 transition"
               :disabled="store.scanning"
+              title="扫描新增资源，并自动整理标题、评价与作者标签（绝不改硬盘文件）"
               @click="store.scanAll"
             >
               <RefreshCw class="w-3.5 h-3.5" :class="store.scanning ? 'animate-spin' : ''" />
-              <span class="hidden md:inline">{{ store.scanning ? '扫描中' : '扫描' }}</span>
+              <span class="hidden md:inline">{{ store.scanning ? '刷新中' : '刷新' }}</span>
             </button>
           </div>
         </header>
@@ -815,20 +817,16 @@ function videoEpisodeCountBadge(item: Item): string | null {
             无评价
           </button>
 
-          <!-- Game/Comic-only quick entry to non-destructive Title Cleanup -->
+          <!-- Comic-only quick entry to Smart Multi-Volume Auto Grouping -->
           <button
-            v-if="store.activeNav === 'game' || store.activeNav === 'comic'"
+            v-if="store.activeNav === 'comic'"
             type="button"
-            class="ml-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border border-ds-hairline text-ds-secondary hover:text-ds-accent hover:border-ds-accent/40 hover:bg-[var(--accent-soft)] transition"
-            :title="
-              store.activeNav === 'comic'
-                ? '预览并识别开头 [作者] 加入标签、清理卡片标题（绝不改动硬盘文件）'
-                : '预览并拆出文件夹名里的评语到「我的评价」（绝不改动硬盘文件）'
-            "
-            @click="store.showCleanupModal = true"
+            class="ml-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border border-sky-500/35 bg-sky-500/10 text-sky-600 dark:text-sky-300 hover:bg-sky-500/20 transition"
+            title="自动识别同系列分卷与可追加的新卷，一键合并为合集卡片（绝不移动硬盘文件）"
+            @click="store.showVolumeGroupModal = true"
           >
-            <Sparkles class="w-3 h-3" />
-            {{ store.activeNav === 'comic' ? '整理作者与标题' : '整理标题评价' }}
+            <Layers class="w-3 h-3" />
+            自动识别分卷
           </button>
         </div>
 
@@ -1087,6 +1085,15 @@ function videoEpisodeCountBadge(item: Item): string | null {
                       {{ item.volume_count }} 卷
                     </span>
 
+                    <!-- Open Comic Tab Indicator -->
+                    <span
+                      v-if="item.media_type === 'comic' && openComicTabIds.has(item.id) && !store.batchMode"
+                      class="absolute bottom-2 left-2 z-[2] text-[10px] font-medium px-1.5 py-0.5 rounded bg-sky-500/90 text-white backdrop-blur-sm inline-flex items-center gap-1 shadow-sm"
+                    >
+                      <BookOpen class="w-2.5 h-2.5" />
+                      阅读中
+                    </span>
+
                     <!-- Novel Format Badge (TXT / EPUB / MD / PDF) -->
                     <span
                       v-if="novelFormatBadge(item) && !store.batchMode"
@@ -1283,6 +1290,17 @@ function videoEpisodeCountBadge(item: Item): string | null {
         </div>
       </template>
 
+      <!-- Minimized Multi-Tab Comic Bar -->
+      <ComicTabBar
+        v-if="store.comicTabs.length > 0 && store.comicReaderMinimized"
+        :tabs="store.comicTabs"
+        :groups="store.comicTabGroups"
+        :active-tab-id="store.activeComicTabId"
+        @restore="store.restoreComicReader"
+        @close-tab="store.closeComicTab"
+        @close-all="store.closeAllComicTabs"
+      />
+
       <!-- Persistent Minimal ASMR Audio Bar -->
       <AudioPlayerBar
         v-if="store.activeAudio"
@@ -1303,16 +1321,19 @@ function videoEpisodeCountBadge(item: Item): string | null {
       :cover-version="store.coverVersion"
       :initial-cover-size="coverSizes[store.selectedItem.id] ?? null"
       :locale-emulator-configured="Boolean(store.config.locale_emulator_path.trim())"
-      :suppressed="Boolean(store.activeComic || store.activeNovel || store.activeVideo || store.showCleanupModal || store.activeCoverCrop || showMergeModal)"
+      :suppressed="Boolean((store.comicTabs.length > 0 && !store.comicReaderMinimized) || store.activeNovel || store.activeVideo || store.showVolumeGroupModal || store.activeCoverCrop || showMergeModal)"
       :load-executables="store.listGameExecutables"
       :load-comic-volumes="store.getComicVolumes"
       :load-comic-folder-volumes="store.listComicFolderVolumes"
+      :append-candidates="store.items"
       @close="store.selectedItemId = null"
       @save="handleSaveItem"
       @open="store.openItem"
       @open-comic-volume="(it, volIdx) => store.openComic(it, volIdx)"
       @reorder-comic-volumes="store.reorderCollectionVolumes"
       @reorder-comic-folder-volumes="store.reorderComicFolderVolumes"
+      @append-comic-volumes="store.appendComicVolumesToCollection"
+      @remove-comic-volume="store.removeVolumeFromCollection"
       @split-comic-collection="store.splitComicCollection"
       @open-episodes="store.openVideoEpisodes"
       @open-folder="store.openFolder"
@@ -1336,13 +1357,12 @@ function videoEpisodeCountBadge(item: Item): string | null {
       @auto-crop="() => store.activeCoverCrop && store.autoCropCover(store.activeCoverCrop.sourceInfo.item_id)"
     />
 
-    <!-- Non-Destructive Title & Review/Author Cleanup Preview Modal -->
-    <TitleCleanupModal
-      v-if="store.showCleanupModal"
-      :media-type="store.activeNav === 'comic' ? 'comic' : 'game'"
-      :load-preview="() => store.previewTitleCleanup(store.activeNav === 'comic' ? 'comic' : 'game')"
-      :apply-entries="store.applyTitleCleanup"
-      @close="store.showCleanupModal = false"
+    <!-- Smart Multi-Volume Comic Auto-Grouping Modal -->
+    <ComicVolumeGroupModal
+      v-if="store.showVolumeGroupModal"
+      :load-preview="store.previewComicVolumeGroups"
+      :apply-entries="store.applyComicVolumeGroups"
+      @close="store.showVolumeGroupModal = false"
     />
 
     <!-- Merge Comic Volumes Modal -->
@@ -1402,13 +1422,26 @@ function videoEpisodeCountBadge(item: Item): string | null {
       </div>
     </div>
 
-    <!-- Fullscreen Minimal Comic Reader Overlay -->
+    <!-- Browser-Style Multi-Tab Comic Reader Overlay -->
     <ComicReader
-      v-if="store.activeComic"
-      :manifest="store.activeComic.manifest"
-      :initial-progress="store.activeComic.initialProgress"
-      @close="store.activeComic = null"
-      @save-progress="(p) => store.activeComic && store.saveItemProgress(store.activeComic.manifest.item_id, p)"
+      v-if="store.comicTabs.length > 0"
+      :tabs="store.comicTabs"
+      :groups="store.comicTabGroups"
+      :active-tab-id="store.activeComicTabId"
+      :minimized="store.comicReaderMinimized"
+      @switch-tab="store.switchComicTab"
+      @close-tab="store.closeComicTab"
+      @close-other-tabs="store.closeOtherComicTabs"
+      @minimize="store.minimizeComicReader"
+      @close-all="store.closeAllComicTabs"
+      @reorder-tabs="store.reorderComicTabs"
+      @create-group="store.createComicTabGroup"
+      @assign-group="store.assignTabToGroup"
+      @update-group="store.updateComicTabGroup"
+      @toggle-group-collapse="store.toggleComicTabGroupCollapse"
+      @ungroup="store.ungroupComicTabGroup"
+      @close-group="store.closeComicTabGroup"
+      @save-progress="(itemId, p) => store.saveItemProgress(itemId, p)"
     />
 
     <!-- Fullscreen High-Craft Novel Reader Overlay -->
@@ -1430,12 +1463,20 @@ function videoEpisodeCountBadge(item: Item): string | null {
       @play-episode="(ep) => store.activeVideo && store.playVideoEpisode(store.activeVideo.manifest.item_id, ep, store.activeVideo.manifest.episodes.length)"
     />
 
-    <!-- Toast (Automatically shifts up to avoid overlapping AudioPlayerBar & Batch Bar!) -->
+    <!-- Toast (Automatically shifts up to avoid overlapping Bottom Bars!) -->
     <div
       v-if="store.toast"
       class="fixed right-5 z-[60] px-4 py-2.5 rounded-lg shadow-xl text-xs font-medium text-white border border-white/10 transition-all"
       :class="[
-        store.activeAudio ? 'bottom-28' : store.batchMode ? 'bottom-20' : 'bottom-5',
+        store.activeAudio && store.comicTabs.length > 0 && store.comicReaderMinimized
+          ? 'bottom-36'
+          : store.activeAudio
+            ? 'bottom-28'
+            : store.comicTabs.length > 0 && store.comicReaderMinimized
+              ? 'bottom-16'
+              : store.batchMode
+                ? 'bottom-20'
+                : 'bottom-5',
         store.toast.type === 'error'
           ? 'bg-rose-600'
           : store.toast.type === 'success'

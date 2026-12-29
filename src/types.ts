@@ -116,7 +116,50 @@ export interface ScanResult {
   recovered: number
   unchanged: number
   marked_missing: number
+  cleaned_titles?: number
+  added_tags?: number
+  volume_groups_found?: number
   errors: string[]
+}
+
+export interface ComicVolumeGroupMember {
+  item_id: string
+  title: string
+  rel_path: string
+  already_in_collection?: boolean
+}
+
+export interface ComicVolumeGroupProposal {
+  group_key: string
+  existing_collection_id: string | null
+  existing_collection_title: string | null
+  suggested_title: string
+  author_tag: string | null
+  members: ComicVolumeGroupMember[]
+}
+
+export interface ComicVolumeGroupApplyEntry {
+  existing_collection_id: string | null
+  title: string
+  item_ids: string[]
+  author_tag: string | null
+}
+
+export type ComicTabGroupColor = 'sky' | 'amber' | 'emerald' | 'violet' | 'rose'
+
+export interface ComicTabGroup {
+  id: string
+  name: string
+  color: ComicTabGroupColor
+  collapsed: boolean
+}
+
+export interface ComicTab {
+  id: string
+  manifest: ComicManifest
+  progress: ComicProgress | null
+  groupId: string | null
+  jumpSeq?: number
 }
 
 export interface AppConfig {

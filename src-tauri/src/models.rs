@@ -160,7 +160,40 @@ pub struct ScanResult {
     pub recovered: i64,
     pub unchanged: i64,
     pub marked_missing: i64,
+    #[serde(default)]
+    pub cleaned_titles: i64,
+    #[serde(default)]
+    pub added_tags: i64,
+    #[serde(default)]
+    pub volume_groups_found: i64,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComicVolumeGroupMember {
+    pub item_id: String,
+    pub title: String,
+    pub rel_path: String,
+    #[serde(default)]
+    pub already_in_collection: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComicVolumeGroupProposal {
+    pub group_key: String,
+    pub existing_collection_id: Option<String>,
+    pub existing_collection_title: Option<String>,
+    pub suggested_title: String,
+    pub author_tag: Option<String>,
+    pub members: Vec<ComicVolumeGroupMember>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComicVolumeGroupApplyEntry {
+    pub existing_collection_id: Option<String>,
+    pub title: String,
+    pub item_ids: Vec<String>,
+    pub author_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

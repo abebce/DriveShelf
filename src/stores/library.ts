@@ -10,6 +10,11 @@ import type {
   CleanupProposal,
   ComicManifest,
   ComicProgress,
+  ComicTab,
+  ComicTabGroup,
+  ComicTabGroupColor,
+  ComicVolumeGroupApplyEntry,
+  ComicVolumeGroupProposal,
   CoverSourceInfo,
   CropRect,
   EnvironmentInfo,
@@ -33,6 +38,7 @@ import {
   parseNovelProgress,
   parseVideoProgress,
 } from '../utils/reader'
+import { pruneEmptyTabGroups, resolveNextActiveTabId, TAB_GROUP_COLORS } from '../utils/tabs'
 
 export type RatingFilter = 'all' | '5' | '4plus' | 'unrated'
 export type ReviewFilter = 'all' | 'has_review' | 'no_review'
@@ -72,12 +78,13 @@ export const useLibraryStore = defineStore('library', () => {
 
   const batchMode = ref(false)
   const batchSelectedIds = ref<string[]>([])
-  const showCleanupModal = ref(false)
+  const showVolumeGroupModal = ref(false)
 
   const selectedItemId = ref<string | null>(null)
-  const activeComic = ref<{ manifest: ComicManifest; initialProgress: ComicProgress | null } | null>(
-    null,
-  )
+  const comicTabs = ref<ComicTab[]>([])
+  const comicTabGroups = ref<ComicTabGroup[]>([])
+  const activeComicTabId = ref<string | null>(null)
+  const comicReaderMinimized = ref(false)
   const activeAudio = ref<{ manifest: AudioManifest; initialProgress: AudioProgress | null } | null>(
     null,
   )
@@ -270,11 +277,21 @@ export const useLibraryStore = defineStore('library', () => {
       const added = results.reduce((s, r) => s + r.added, 0)
       const recovered = results.reduce((s, r) => s + r.recovered, 0)
       const updated = results.reduce((s, r) => s + r.updated, 0)
+      const cleaned = results.reduce((s, r) => s + (r.cleaned_titles ?? 0), 0)
+      const tagsAdded = results.reduce((s, r) => s + (r.added_tags ?? 0), 0)
+      const groupsFound = results.reduce((s, r) => s + (r.volume_groups_found ?? 0), 0)
       const errs = results.flatMap((r) => r.errors)
+      const parts = [`新增 ${added}`, `更新 ${updated}`, `找回 ${recovered}`]
+      if (cleaned > 0 || tagsAdded > 0) {
+        parts.push(`自动整理标题 ${cleaned} / 标签 ${tagsAdded}`)
+      }
+      if (groupsFound > 0) {
+        parts.push(`发现 ${groupsFound} 组可合并分卷`)
+      }
       if (errs.length > 0) {
-        showToast(`扫描完成（新增 ${added} / 找回 ${recovered}），有 ${errs.length} 条警告`, 'error')
+        showToast(`刷新完成（${parts.join('，')}），有 ${errs.length} 条警告`, 'error')
       } else {
-        showToast(`扫描完成：新增 ${added}，更新 ${updated}，找回 ${recovered}`, 'success')
+        showToast(`刷新完成：${parts.join('，')}`, 'success')
       }
       if (added > 0 || updated > 0) {
         coverVersion.value += 1
@@ -356,6 +373,12 @@ export const useLibraryStore = defineStore('library', () => {
 
   async function openComic(item: Item, startVolumeIndex?: number) {
     try {
+      const existing = comicTabs.value.find((t) => t.id === item.id)
+      if (existing && startVolumeIndex == null) {
+        activeComicTabId.value = existing.id
+        comicReaderMinimized.value = false
+        return
+      }
       const manifest = await invoke<ComicManifest>('get_comic_pages', { itemId: item.id })
       let initialProgress = parseComicProgress(item.progress_json)
       if (
@@ -368,19 +391,146 @@ export const useLibraryStore = defineStore('library', () => {
           page: targetVol.start_page,
           total: manifest.pages.length,
           mode: initialProgress?.mode ?? 'single',
-          rtl: initialProgress?.rtl ?? true,
+          rtl: false,
           volume_index: startVolumeIndex,
           volume_page: 0,
           volume_name: targetVol.name,
         }
       }
-      activeComic.value = {
-        manifest,
-        initialProgress,
+      if (existing) {
+        existing.manifest = manifest
+        existing.progress = initialProgress
+        existing.jumpSeq = (existing.jumpSeq ?? 0) + 1
+      } else {
+        comicTabs.value.push({
+          id: item.id,
+          manifest,
+          progress: initialProgress,
+          groupId: null,
+          jumpSeq: 0,
+        })
       }
+      activeComicTabId.value = item.id
+      comicReaderMinimized.value = false
     } catch (e) {
       showToast(String(e), 'error')
     }
+  }
+
+  function switchComicTab(tabId: string) {
+    if (!comicTabs.value.some((t) => t.id === tabId)) return
+    activeComicTabId.value = tabId
+    comicReaderMinimized.value = false
+  }
+
+  function minimizeComicReader() {
+    comicReaderMinimized.value = true
+  }
+
+  function restoreComicReader(tabId?: string) {
+    if (comicTabs.value.length === 0) return
+    if (tabId && comicTabs.value.some((t) => t.id === tabId)) {
+      activeComicTabId.value = tabId
+    } else if (!activeComicTabId.value) {
+      activeComicTabId.value = comicTabs.value[0].id
+    }
+    comicReaderMinimized.value = false
+  }
+
+  function closeComicTab(tabId: string) {
+    const nextActive = resolveNextActiveTabId(comicTabs.value, tabId, activeComicTabId.value)
+    comicTabs.value = comicTabs.value.filter((t) => t.id !== tabId)
+    comicTabGroups.value = pruneEmptyTabGroups(comicTabs.value, comicTabGroups.value)
+    activeComicTabId.value = nextActive
+    if (comicTabs.value.length === 0) {
+      comicReaderMinimized.value = false
+    }
+  }
+
+  function closeOtherComicTabs(keepTabId: string) {
+    const target = comicTabs.value.find((t) => t.id === keepTabId)
+    if (!target) return
+    comicTabs.value = [target]
+    comicTabGroups.value = pruneEmptyTabGroups(comicTabs.value, comicTabGroups.value)
+    activeComicTabId.value = keepTabId
+  }
+
+  function closeAllComicTabs() {
+    comicTabs.value = []
+    comicTabGroups.value = []
+    activeComicTabId.value = null
+    comicReaderMinimized.value = false
+  }
+
+  function reorderComicTabs(orderedIds: string[]) {
+    const pos = new Map<string, number>()
+    orderedIds.forEach((id, i) => pos.set(id, i))
+    comicTabs.value = [...comicTabs.value].sort(
+      (a, b) => (pos.get(a.id) ?? 9999) - (pos.get(b.id) ?? 9999),
+    )
+  }
+
+  let groupSeq = 1
+  function createComicTabGroup(tabIds: string[], name?: string, color?: ComicTabGroupColor) {
+    const idSet = new Set(tabIds)
+    const members = comicTabs.value.filter((t) => idSet.has(t.id))
+    if (members.length === 0) return null
+    const pickedColor =
+      color ?? TAB_GROUP_COLORS[comicTabGroups.value.length % TAB_GROUP_COLORS.length].key
+    const group: ComicTabGroup = {
+      id: `grp-${Date.now()}-${groupSeq}`,
+      name: name?.trim() || `组合 ${groupSeq}`,
+      color: pickedColor,
+      collapsed: false,
+    }
+    groupSeq += 1
+    comicTabGroups.value.push(group)
+    for (const t of members) {
+      t.groupId = group.id
+    }
+    return group
+  }
+
+  function assignTabToGroup(tabId: string, groupId: string | null) {
+    const tab = comicTabs.value.find((t) => t.id === tabId)
+    if (!tab) return
+    tab.groupId = groupId
+    comicTabGroups.value = pruneEmptyTabGroups(comicTabs.value, comicTabGroups.value)
+  }
+
+  function updateComicTabGroup(
+    groupId: string,
+    patch: Partial<Pick<ComicTabGroup, 'name' | 'color' | 'collapsed'>>,
+  ) {
+    const g = comicTabGroups.value.find((x) => x.id === groupId)
+    if (!g) return
+    if (patch.name !== undefined) g.name = patch.name.trim() || g.name
+    if (patch.color !== undefined) g.color = patch.color
+    if (patch.collapsed !== undefined) g.collapsed = patch.collapsed
+  }
+
+  function toggleComicTabGroupCollapse(groupId: string) {
+    const g = comicTabGroups.value.find((x) => x.id === groupId)
+    if (g) g.collapsed = !g.collapsed
+  }
+
+  function ungroupComicTabGroup(groupId: string) {
+    for (const t of comicTabs.value) {
+      if (t.groupId === groupId) t.groupId = null
+    }
+    comicTabGroups.value = comicTabGroups.value.filter((g) => g.id !== groupId)
+  }
+
+  function closeComicTabGroup(groupId: string) {
+    const remaining = comicTabs.value.filter((t) => t.groupId !== groupId)
+    const nextActive =
+      activeComicTabId.value && remaining.some((t) => t.id === activeComicTabId.value)
+        ? activeComicTabId.value
+        : remaining[0]?.id ?? null
+    comicTabs.value = remaining
+    comicTabGroups.value = pruneEmptyTabGroups(remaining, comicTabGroups.value)
+    activeComicTabId.value = nextActive
+    if (remaining.length === 0) comicReaderMinimized.value = false
   }
 
   async function mergeComicCollection(itemIds: string[], title?: string) {
@@ -437,24 +587,80 @@ export const useLibraryStore = defineStore('library', () => {
 
   async function reorderCollectionVolumes(collectionId: string, childIds: string[]) {
     try {
-      await invoke('reorder_collection_volumes', { collectionId, childIds })
+      const updated = await invoke<Item>('reorder_collection_volumes', { collectionId, childIds })
+      const idx = items.value.findIndex((i) => i.id === collectionId)
+      if (idx >= 0) items.value[idx] = updated
+      coverVersion.value += 1
       showToast('已更新分卷顺序', 'success')
-      return true
+      return updated
     } catch (e) {
       showToast(String(e), 'error')
-      return false
+      return null
     }
   }
 
   async function reorderComicFolderVolumes(itemId: string, volumeNames: string[]) {
     try {
-      await invoke('reorder_comic_folder_volumes', { itemId, volumeNames })
+      const updated = await invoke<Item>('reorder_comic_folder_volumes', { itemId, volumeNames })
+      const idx = items.value.findIndex((i) => i.id === itemId)
+      if (idx >= 0) items.value[idx] = updated
+      coverVersion.value += 1
       showToast('已更新分卷顺序', 'success')
-      return true
+      return updated
     } catch (e) {
       showToast(String(e), 'error')
-      return false
+      return null
     }
+  }
+
+  async function appendComicVolumesToCollection(collectionId: string, itemIds: string[]) {
+    if (itemIds.length === 0) return null
+    try {
+      const updated = await invoke<Item>('append_comic_volumes_to_collection', {
+        collectionId,
+        itemIds,
+      })
+      showToast(`已追加 ${itemIds.length} 卷到「${updated.title}」`, 'success')
+      await refreshAll()
+      return updated
+    } catch (e) {
+      showToast(String(e), 'error')
+      return null
+    }
+  }
+
+  async function removeVolumeFromCollection(collectionId: string, childId: string) {
+    try {
+      const updated = await invoke<Item | null>('remove_volume_from_collection', {
+        collectionId,
+        childId,
+      })
+      if (updated) {
+        coverVersion.value += 1
+        showToast('已移出该分卷', 'success')
+      } else {
+        if (selectedItemId.value === collectionId) {
+          selectedItemId.value = null
+        }
+        showToast('剩余不足 2 卷，已自动解散为独立卡片', 'success')
+      }
+      await refreshAll()
+      return updated
+    } catch (e) {
+      showToast(String(e), 'error')
+      return null
+    }
+  }
+
+  async function previewComicVolumeGroups(): Promise<ComicVolumeGroupProposal[]> {
+    return await invoke<ComicVolumeGroupProposal[]>('preview_comic_volume_groups')
+  }
+
+  async function applyComicVolumeGroups(entries: ComicVolumeGroupApplyEntry[]): Promise<number> {
+    const count = await invoke<number>('apply_comic_volume_groups', { entries })
+    showToast(`已合并 ${count} 组漫画分卷（未改动任何硬盘文件）`, 'success')
+    await refreshAll()
+    return count
   }
 
   async function openAudio(item: Item) {
@@ -701,6 +907,10 @@ export const useLibraryStore = defineStore('library', () => {
     const progressJson = JSON.stringify(progress)
     const target = items.value.find((i) => i.id === itemId)
     if (target) target.progress_json = progressJson
+    const tab = comicTabs.value.find((t) => t.id === itemId)
+    if (tab && 'page' in progress) {
+      tab.progress = progress
+    }
     try {
       await invoke('save_item_progress', { itemId, progressJson })
     } catch (e) {
@@ -855,10 +1065,13 @@ export const useLibraryStore = defineStore('library', () => {
     viewMode,
     batchMode,
     batchSelectedIds,
-    showCleanupModal,
+    showVolumeGroupModal,
     selectedItemId,
     selectedItem,
-    activeComic,
+    comicTabs,
+    comicTabGroups,
+    activeComicTabId,
+    comicReaderMinimized,
     activeAudio,
     activeVideo,
     activeNovel,
@@ -883,12 +1096,29 @@ export const useLibraryStore = defineStore('library', () => {
     launchItem,
     listGameExecutables,
     openComic,
+    switchComicTab,
+    minimizeComicReader,
+    restoreComicReader,
+    closeComicTab,
+    closeOtherComicTabs,
+    closeAllComicTabs,
+    reorderComicTabs,
+    createComicTabGroup,
+    assignTabToGroup,
+    updateComicTabGroup,
+    toggleComicTabGroupCollapse,
+    ungroupComicTabGroup,
+    closeComicTabGroup,
     mergeComicCollection,
     splitComicCollection,
     getComicVolumes,
     listComicFolderVolumes,
     reorderCollectionVolumes,
     reorderComicFolderVolumes,
+    appendComicVolumesToCollection,
+    removeVolumeFromCollection,
+    previewComicVolumeGroups,
+    applyComicVolumeGroups,
     openAudio,
     openNovel,
     openVideoEpisodes,

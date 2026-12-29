@@ -4,8 +4,6 @@ import { convertFileSrc } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
-  ArrowDown,
-  ArrowUp,
   BookOpen,
   BookText,
   Check,
@@ -16,6 +14,7 @@ import {
   Film,
   FolderOpen,
   Gamepad2,
+  GripVertical,
   Headphones,
   ImagePlus,
   Layers,
@@ -35,6 +34,7 @@ import {
   formatPlayTime,
   formatTag,
   normalizeNamespace,
+  reorderWithinList,
   TAG_CATEGORIES,
   tagDotClass,
   tagPillClass,
@@ -59,6 +59,7 @@ const props = defineProps<{
   loadExecutables: (itemId: string) => Promise<string[]>
   loadComicVolumes?: (itemId: string) => Promise<Item[]>
   loadComicFolderVolumes?: (itemId: string) => Promise<string[]>
+  appendCandidates?: Item[]
 }>()
 
 const emit = defineEmits<{
@@ -68,6 +69,8 @@ const emit = defineEmits<{
   openComicVolume: [item: Item, volumeIndex: number]
   reorderComicVolumes: [collectionId: string, childIds: string[]]
   reorderComicFolderVolumes: [itemId: string, volumeNames: string[]]
+  appendComicVolumes: [collectionId: string, itemIds: string[]]
+  removeComicVolume: [collectionId: string, childId: string]
   splitComicCollection: [collectionId: string]
   openEpisodes: [item: Item]
   openFolder: [itemId: string]
@@ -108,6 +111,50 @@ const loadingExes = ref(false)
 const comicVolumes = ref<{ id?: string; title: string }[]>([])
 const loadingVolumes = ref(false)
 const confirmSplit = ref(false)
+const confirmRemoveVolId = ref<string | null>(null)
+const showAppendPicker = ref(false)
+const appendSearch = ref('')
+const appendSelectedIds = ref<string[]>([])
+
+const filteredAppendCandidates = computed(() => {
+  const kw = appendSearch.value.trim().toLowerCase()
+  const list = (props.appendCandidates ?? []).filter(
+    (it) =>
+      it.media_type === 'comic' &&
+      !it.is_collection &&
+      !it.parent_id &&
+      it.id !== props.item.id &&
+      (it.volume_count ?? 0) < 2,
+  )
+  if (!kw) return list.slice(0, 40)
+  return list
+    .filter((it) => it.title.toLowerCase().includes(kw) || it.rel_path.toLowerCase().includes(kw))
+    .slice(0, 40)
+})
+
+function toggleAppendSelect(itemId: string) {
+  const idx = appendSelectedIds.value.indexOf(itemId)
+  if (idx >= 0) appendSelectedIds.value.splice(idx, 1)
+  else appendSelectedIds.value.push(itemId)
+}
+
+function submitAppendVolumes() {
+  if (appendSelectedIds.value.length === 0) return
+  emit('appendComicVolumes', props.item.id, [...appendSelectedIds.value])
+  appendSelectedIds.value = []
+  appendSearch.value = ''
+  showAppendPicker.value = false
+}
+
+function handleRemoveVolume(childId: string) {
+  if (confirmRemoveVolId.value !== childId) {
+    confirmRemoveVolId.value = childId
+    return
+  }
+  confirmRemoveVolId.value = null
+  emit('removeComicVolume', props.item.id, childId)
+}
+
 const isMultiVolumeComic = computed(
   () =>
     props.item.media_type === 'comic' &&
@@ -117,6 +164,10 @@ const isMultiVolumeComic = computed(
 async function refreshComicVolumes(item: Item) {
   comicVolumes.value = []
   confirmSplit.value = false
+  confirmRemoveVolId.value = null
+  showAppendPicker.value = false
+  appendSelectedIds.value = []
+  appendSearch.value = ''
   if (item.media_type !== 'comic') return
   if (!item.is_collection && (item.volume_count ?? 0) <= 1) return
   loadingVolumes.value = true
@@ -133,25 +184,88 @@ async function refreshComicVolumes(item: Item) {
   }
 }
 
-function moveComicVolume(idx: number, delta: -1 | 1) {
-  const target = idx + delta
-  if (target < 0 || target >= comicVolumes.value.length) return
-  const next = [...comicVolumes.value]
-  const [moved] = next.splice(idx, 1)
-  next.splice(target, 0, moved)
-  comicVolumes.value = next
-  if (props.item.is_collection) {
-    const ids = next.map((v) => v.id).filter((id): id is string => Boolean(id))
-    if (ids.length === next.length) {
-      emit('reorderComicVolumes', props.item.id, ids)
+watch(
+  () => props.item.volume_count,
+  () => {
+    if (props.item.id === activeItemId && isMultiVolumeComic.value) {
+      refreshComicVolumes(props.item)
     }
-  } else {
-    emit(
-      'reorderComicFolderVolumes',
-      props.item.id,
-      next.map((v) => v.title),
-    )
+  },
+)
+
+// Pointer Drag-to-Reorder for Comic Volumes (avoids conflict with Tauri file drag-drop)
+const volDragIndex = ref<number | null>(null)
+const volDropIndex = ref<number | null>(null)
+let volDragStartY = 0
+let volDragActivated = false
+let volDragJustFinished = false
+let volPendingIdx: number | null = null
+
+function startVolumeDrag(idx: number, e: PointerEvent) {
+  if (e.button !== 0 || comicVolumes.value.length <= 1) return
+  volPendingIdx = idx
+  volDragStartY = e.clientY
+  volDragActivated = false
+  window.addEventListener('pointermove', onVolumePointerMove)
+  window.addEventListener('pointerup', onVolumePointerUp)
+  window.addEventListener('pointercancel', onVolumePointerUp)
+}
+
+function onVolumePointerMove(e: PointerEvent) {
+  if (volPendingIdx === null) return
+  if (!volDragActivated) {
+    if (Math.abs(e.clientY - volDragStartY) < 4) return
+    volDragActivated = true
+    volDragIndex.value = volPendingIdx
   }
+  const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-vol-row-idx]') as HTMLElement | null
+  if (el) {
+    const targetIdx = Number(el.dataset.volRowIdx)
+    if (Number.isFinite(targetIdx)) {
+      volDropIndex.value = targetIdx
+    }
+  }
+}
+
+function onVolumePointerUp() {
+  window.removeEventListener('pointermove', onVolumePointerMove)
+  window.removeEventListener('pointerup', onVolumePointerUp)
+  window.removeEventListener('pointercancel', onVolumePointerUp)
+
+  if (volDragActivated && volDragIndex.value !== null && volDropIndex.value !== null) {
+    const fromIdx = volDragIndex.value
+    const toIdx = volDropIndex.value
+    if (fromIdx !== toIdx) {
+      const next = reorderWithinList(comicVolumes.value, fromIdx, toIdx)
+      comicVolumes.value = next
+      if (props.item.is_collection) {
+        const ids = next.map((v) => v.id).filter((id): id is string => Boolean(id))
+        if (ids.length === next.length) {
+          emit('reorderComicVolumes', props.item.id, ids)
+        }
+      } else {
+        emit(
+          'reorderComicFolderVolumes',
+          props.item.id,
+          next.map((v) => v.title),
+        )
+      }
+    }
+    volDragJustFinished = true
+    window.setTimeout(() => {
+      volDragJustFinished = false
+    }, 120)
+  }
+
+  volPendingIdx = null
+  volDragIndex.value = null
+  volDropIndex.value = null
+  volDragActivated = false
+}
+
+function onVolumeTitleClick(idx: number) {
+  if (volDragJustFinished) return
+  emit('openComicVolume', props.item, idx)
 }
 
 function handleSplitCollection() {
@@ -677,6 +791,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWindowKeydown)
   window.removeEventListener('paste', onWindowPaste)
   document.removeEventListener('mousedown', onDocumentMousedown)
+  window.removeEventListener('pointermove', onVolumePointerMove)
+  window.removeEventListener('pointerup', onVolumePointerUp)
+  window.removeEventListener('pointercancel', onVolumePointerUp)
   if (unlistenTauriDrop) {
     unlistenTauriDrop()
     unlistenTauriDrop = null
@@ -1062,66 +1179,136 @@ onBeforeUnmount(() => {
           v-if="isMultiVolumeComic"
           class="rounded-xl border border-ds-hairline bg-ds-inset/60 overflow-hidden"
         >
-          <div class="px-4 py-3 border-b border-ds-hairline flex items-center justify-between gap-3">
+          <div class="px-4 py-3 border-b border-ds-hairline flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2 text-xs font-semibold text-ds-secondary">
               <Layers class="w-3.5 h-3.5 text-sky-400" />
               <span>分卷目录（{{ comicVolumes.length || item.volume_count }} 卷）</span>
               <span v-if="loadingVolumes" class="font-normal text-ds-muted">读取中...</span>
+              <span v-else-if="comicVolumes.length > 1" class="hidden sm:inline font-normal text-[11px] text-ds-muted">
+                拖动左侧手柄排序 · 首位变化自动更新封面
+              </span>
             </div>
 
-            <button
-              v-if="item.is_collection"
-              type="button"
-              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium transition"
-              :class="
-                confirmSplit
-                  ? 'border-rose-500/60 bg-rose-500/15 text-rose-500 hover:bg-rose-500/25'
-                  : 'border-ds-subtle text-ds-secondary hover:text-rose-500 hover:border-rose-500/40'
-              "
-              title="将合集拆回独立卡片，不会删除硬盘上的任何文件"
-              @click="handleSplitCollection"
-            >
-              <Unlink class="w-3 h-3" />
-              {{ confirmSplit ? '再次点击确认拆分' : '拆分为独立卡片' }}
-            </button>
+            <div v-if="item.is_collection" class="flex items-center gap-1.5">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-300 hover:bg-sky-500/20 text-[11px] font-medium transition"
+                title="向当前合集追加新的单卷漫画（不移动硬盘文件）"
+                @click="showAppendPicker = !showAppendPicker"
+              >
+                <Plus class="w-3 h-3" />
+                添加分卷
+              </button>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium transition"
+                :class="
+                  confirmSplit
+                    ? 'border-rose-500/60 bg-rose-500/15 text-rose-500 hover:bg-rose-500/25'
+                    : 'border-ds-subtle text-ds-secondary hover:text-rose-500 hover:border-rose-500/40'
+                "
+                title="将合集拆回独立卡片，不会删除硬盘上的任何文件"
+                @click="handleSplitCollection"
+              >
+                <Unlink class="w-3 h-3" />
+                {{ confirmSplit ? '再次点击确认拆分' : '拆分为独立卡片' }}
+              </button>
+            </div>
+          </div>
+
+          <!-- Inline Append Volume Picker -->
+          <div
+            v-if="showAppendPicker && item.is_collection"
+            class="px-4 py-3 border-b border-ds-hairline bg-ds-surface/80 space-y-2.5 text-xs"
+          >
+            <div class="flex items-center gap-2">
+              <input
+                v-model="appendSearch"
+                placeholder="搜索未归组的单卷漫画..."
+                class="flex-1 px-2.5 py-1.5 rounded-lg border border-ds-subtle bg-ds-inset text-xs text-ds-primary placeholder-ds-muted focus:outline-none focus:border-ds-accent"
+              />
+              <button
+                type="button"
+                class="px-3 py-1.5 rounded-lg bg-ds-accent hover:bg-ds-accent-hover text-white font-medium disabled:opacity-40 transition"
+                :disabled="appendSelectedIds.length === 0"
+                @click="submitAppendVolumes"
+              >
+                追加 ({{ appendSelectedIds.length }})
+              </button>
+              <button
+                type="button"
+                class="px-2 py-1.5 rounded-lg text-ds-muted hover:text-ds-primary hover:bg-ds-hover transition"
+                @click="showAppendPicker = false"
+              >
+                取消
+              </button>
+            </div>
+            <div v-if="filteredAppendCandidates.length > 0" class="max-h-40 overflow-y-auto space-y-0.5 pr-1">
+              <label
+                v-for="cand in filteredAppendCandidates"
+                :key="cand.id"
+                class="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-ds-hover cursor-pointer"
+              >
+                <input
+                  type="checkbox"
+                  :checked="appendSelectedIds.includes(cand.id)"
+                  class="rounded accent-[var(--accent)]"
+                  @change="toggleAppendSelect(cand.id)"
+                />
+                <span class="truncate text-ds-primary">{{ cand.title }}</span>
+              </label>
+            </div>
+            <div v-else class="py-2 text-center text-[11px] text-ds-muted">
+              当前没有可追加的未归组单卷漫画
+            </div>
           </div>
 
           <div v-if="comicVolumes.length > 0" class="divide-y divide-ds-hairline max-h-60 overflow-y-auto">
             <div
               v-for="(vol, idx) in comicVolumes"
-              :key="vol.id ?? idx"
-              class="px-4 py-2 flex items-center gap-2 text-xs hover:bg-ds-hover/60 transition group"
+              :key="vol.id ?? vol.title"
+              :data-vol-row-idx="idx"
+              class="px-3 py-2 flex items-center gap-2 text-xs transition group select-none"
+              :class="[
+                volDragIndex === idx ? 'opacity-45 bg-ds-hover/60' : 'hover:bg-ds-hover/60',
+                volDropIndex === idx && volDragIndex !== null && volDragIndex !== idx
+                  ? 'ring-2 ring-inset ring-[var(--accent)]'
+                  : '',
+              ]"
             >
+              <button
+                v-if="comicVolumes.length > 1"
+                type="button"
+                class="p-0.5 text-ds-muted/60 hover:text-ds-primary cursor-grab active:cursor-grabbing shrink-0 touch-none"
+                title="按住拖动调整分卷顺序"
+                @pointerdown.stop.prevent="startVolumeDrag(idx, $event)"
+              >
+                <GripVertical class="w-3.5 h-3.5" />
+              </button>
               <span class="w-12 shrink-0 text-[11px] font-mono text-ds-muted">第 {{ idx + 1 }} 卷</span>
               <button
                 type="button"
                 class="flex-1 min-w-0 text-left truncate text-ds-primary hover:text-ds-accent transition"
                 :title="`从第 ${idx + 1} 卷开始阅读：${vol.title}`"
-                @click="emit('openComicVolume', item, idx)"
+                @click="onVolumeTitleClick(idx)"
               >
                 {{ vol.title }}
               </button>
 
-              <div v-if="comicVolumes.length > 1" class="flex items-center gap-0.5 shrink-0">
-                <button
-                  type="button"
-                  class="p-1 rounded hover:bg-ds-surface text-ds-muted hover:text-ds-primary disabled:opacity-25"
-                  :disabled="idx === 0"
-                  title="上移"
-                  @click="moveComicVolume(idx, -1)"
-                >
-                  <ArrowUp class="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  class="p-1 rounded hover:bg-ds-surface text-ds-muted hover:text-ds-primary disabled:opacity-25"
-                  :disabled="idx === comicVolumes.length - 1"
-                  title="下移"
-                  @click="moveComicVolume(idx, 1)"
-                >
-                  <ArrowDown class="w-3.5 h-3.5" />
-                </button>
-              </div>
+              <button
+                v-if="item.is_collection && vol.id"
+                type="button"
+                class="shrink-0 px-2 py-1 rounded-md border text-[11px] transition"
+                :class="
+                  confirmRemoveVolId === vol.id
+                    ? 'border-rose-500/60 bg-rose-500/15 text-rose-500'
+                    : 'border-transparent text-ds-muted opacity-0 group-hover:opacity-100 hover:text-rose-500 hover:border-rose-500/30'
+                "
+                :title="confirmRemoveVolId === vol.id ? '再次点击确认移出该分卷' : '移出该分卷（不删文件）'"
+                @click="handleRemoveVolume(vol.id!)"
+              >
+                {{ confirmRemoveVolId === vol.id ? '确认移出' : '移出' }}
+              </button>
 
               <button
                 type="button"

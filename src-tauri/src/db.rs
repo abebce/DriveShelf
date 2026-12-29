@@ -1674,6 +1674,29 @@ pub fn create_comic_collection(
             }
         }
     }
+    if cover_rel.is_none() {
+        if let Ok(lib_root) = paths.resolve_library_root(
+            first.library_drive_letter.as_deref(),
+            first.library_volume_serial.as_deref(),
+            &first.library_rel_root,
+        ) {
+            if let Ok(first_abs) = crate::portable::safe_join_rel(&lib_root, &first.rel_path) {
+                let first_order = get_item_volume_order(conn, &first.id).unwrap_or_default();
+                if let Some((rel, crop)) = crate::scanner::extract_cover_for_item_with_order(
+                    &first_abs,
+                    "comic",
+                    first_abs.is_file(),
+                    &collection_id,
+                    paths,
+                    None,
+                    &first_order,
+                ) {
+                    cover_rel = Some(rel);
+                    cover_crop_json = crop;
+                }
+            }
+        }
+    }
 
     // 汇总子卷所有不重复标签
     let mut merged_tags: Vec<String> = Vec::new();
@@ -1859,6 +1882,225 @@ pub fn split_comic_collection(conn: &Connection, collection_id: &str) -> Result<
         .map_err(|e| format!("删除合集外壳失败: {e}"))?;
     tx.commit().map_err(|e| format!("提交拆分失败: {e}"))?;
     Ok(restored)
+}
+
+/// 将新的未归组单卷漫画追加到已有合集末尾（不修改/移动硬盘文件，保留已有分卷自定义顺序）。
+pub fn append_comic_volumes_to_collection(
+    conn: &Connection,
+    paths: &AppPaths,
+    collection_id: &str,
+    item_ids: &[String],
+) -> Result<Item, String> {
+    let collection = get_item(conn, paths, collection_id)?;
+    if !collection.is_collection {
+        return Err("目标条目不是可追加分卷的合集".to_string());
+    }
+
+    let existing_children = get_collection_volumes(conn, paths, collection_id)?;
+    let existing_set: std::collections::HashSet<String> =
+        existing_children.iter().map(|c| c.id.clone()).collect();
+
+    let mut to_add: Vec<Item> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in item_ids {
+        if existing_set.contains(id) || !seen.insert(id.clone()) {
+            continue;
+        }
+        let item = get_item(conn, paths, id)?;
+        if item.media_type != "comic" {
+            return Err("只能将漫画条目追加到漫画合集".to_string());
+        }
+        if item.is_collection {
+            return Err("不能将已有合集嵌套追加到其他合集".to_string());
+        }
+        if item.parent_id.is_some() {
+            return Err("所选漫画已属于其他合集".to_string());
+        }
+        to_add.push(item);
+    }
+
+    if to_add.is_empty() {
+        return Ok(collection);
+    }
+
+    to_add.sort_by(|a, b| crate::scanner::nat_cmp(&a.rel_path, &b.rel_path));
+
+    let base_order = existing_children.len() as i64;
+    let total_count = (existing_children.len() + to_add.len()) as i64;
+    let total_size: i64 = existing_children
+        .iter()
+        .chain(to_add.iter())
+        .map(|c| c.file_size.max(0))
+        .sum();
+    let now = now_unix();
+
+    // 合并新增子卷的标签（不重复），若合集尚无作者 Tag 则尝试自动提取
+    let mut merged_tags: Vec<String> = Vec::new();
+    let mut tag_seen = std::collections::HashSet::new();
+    let mut has_circle = false;
+    for t in &collection.tags {
+        if t.namespace == "circle" {
+            has_circle = true;
+        }
+        let fmt = if t.namespace == "tag" {
+            t.name.clone()
+        } else {
+            format!("{}:{}", t.namespace, t.name)
+        };
+        if tag_seen.insert(fmt.to_lowercase()) {
+            merged_tags.push(fmt);
+        }
+    }
+    for child in &to_add {
+        for t in &child.tags {
+            if t.namespace == "circle" {
+                has_circle = true;
+            }
+            let fmt = if t.namespace == "tag" {
+                t.name.clone()
+            } else {
+                format!("{}:{}", t.namespace, t.name)
+            };
+            if tag_seen.insert(fmt.to_lowercase()) {
+                merged_tags.push(fmt);
+            }
+        }
+    }
+    if !has_circle {
+        for child in &to_add {
+            let detected = crate::scanner::parse_comic_title_and_author(&child.title)
+                .1
+                .or_else(|| {
+                    let stem = std::path::Path::new(&child.rel_path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&child.rel_path);
+                    crate::scanner::parse_comic_title_and_author(stem).1
+                });
+            if let Some(author) = detected {
+                let raw = format!("circle:{author}");
+                if tag_seen.insert(raw.to_lowercase()) {
+                    merged_tags.push(raw);
+                    break;
+                }
+            }
+        }
+    }
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启追加分卷事务失败: {e}"))?;
+    for (idx, child) in to_add.iter().enumerate() {
+        tx.execute(
+            "UPDATE items SET parent_id = ?1, volume_order = ?2 WHERE id = ?3",
+            params![collection_id, base_order + (idx as i64) + 1, child.id],
+        )
+        .map_err(|e| format!("追加子卷失败: {e}"))?;
+    }
+    tx.execute(
+        "UPDATE items SET volume_count = ?1, file_count = ?2, file_size = ?3, updated_at = ?4, missing = 0
+         WHERE id = ?5",
+        params![total_count, total_count.max(1), total_size, now, collection_id],
+    )
+    .map_err(|e| format!("更新合集统计失败: {e}"))?;
+    tx.commit().map_err(|e| format!("提交追加分卷失败: {e}"))?;
+
+    if !merged_tags.is_empty() {
+        set_item_tags(conn, collection_id, &merged_tags)?;
+    }
+
+    get_item(conn, paths, collection_id)
+}
+
+/// 从合集中移出单个分卷；若移出后剩余不足 2 卷，自动解散合集外壳并恢复为独立卡片。
+/// 返回 `Ok(Some(updated_collection))` 或 `Ok(None)`（表示合集已自动解散）。
+pub fn remove_volume_from_collection(
+    conn: &Connection,
+    paths: &AppPaths,
+    collection_id: &str,
+    child_id: &str,
+) -> Result<Option<Item>, String> {
+    let is_col: Option<i64> = conn
+        .query_row(
+            "SELECT is_collection FROM items WHERE id = ?1",
+            params![collection_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if is_col != Some(1) {
+        return Err("目标条目不是合集".to_string());
+    }
+
+    let belongs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM items WHERE id = ?1 AND parent_id = ?2",
+            params![child_id, collection_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if belongs == 0 {
+        return Err("该分卷不属于此合集".to_string());
+    }
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启移出分卷事务失败: {e}"))?;
+    tx.execute(
+        "UPDATE items SET parent_id = NULL, volume_order = 0 WHERE id = ?1 AND parent_id = ?2",
+        params![child_id, collection_id],
+    )
+    .map_err(|e| format!("移出分卷失败: {e}"))?;
+
+    let remaining_ids: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id FROM items WHERE parent_id = ?1 ORDER BY volume_order ASC, rel_path COLLATE NOCASE ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![collection_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+
+    if remaining_ids.len() < 2 {
+        tx.execute(
+            "UPDATE items SET parent_id = NULL, volume_order = 0 WHERE parent_id = ?1",
+            params![collection_id],
+        )
+        .map_err(|e| format!("恢复最后分卷失败: {e}"))?;
+        tx.execute("DELETE FROM items WHERE id = ?1", params![collection_id])
+            .map_err(|e| format!("删除空合集外壳失败: {e}"))?;
+        tx.commit().map_err(|e| format!("提交移出分卷失败: {e}"))?;
+        return Ok(None);
+    }
+
+    for (idx, rid) in remaining_ids.iter().enumerate() {
+        tx.execute(
+            "UPDATE items SET volume_order = ?1 WHERE id = ?2",
+            params![(idx as i64) + 1, rid],
+        )
+        .map_err(|e| format!("重排剩余分卷失败: {e}"))?;
+    }
+    let (cnt, total_size): (i64, i64) = tx
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0)
+             FROM items WHERE parent_id = ?1 AND missing = 0",
+            params![collection_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    let now = now_unix();
+    tx.execute(
+        "UPDATE items SET volume_count = ?1, file_count = ?2, file_size = ?3, updated_at = ?4
+         WHERE id = ?5",
+        params![cnt, cnt.max(1), total_size, now, collection_id],
+    )
+    .map_err(|e| format!("更新合集统计失败: {e}"))?;
+    tx.commit().map_err(|e| format!("提交移出分卷失败: {e}"))?;
+
+    get_item(conn, paths, collection_id).map(Some)
 }
 
 /// 扫描结束后同步所有虚拟合集的卷数、总大小与 missing 状态（不刷 updated_at）。
@@ -2059,6 +2301,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shelf_after.len(), 3);
+    }
+
+    #[test]
+    fn test_append_and_remove_volume_from_collection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_exe_dir(tmp.path()).unwrap();
+        let conn = open_db(&paths.db_path).unwrap();
+        let lib = add_library(&conn, "Comics", "comic", Some("E"), None, "Comics", "auto").unwrap();
+        let now = now_unix();
+        for (id, title, rel, size) in [
+            ("a1", "Book 1", "Book 1.cbz", 100),
+            ("a2", "Book 2", "Book 2.cbz", 200),
+            ("a3", "Book 3", "Book 3.cbz", 300),
+        ] {
+            conn.execute(
+                "INSERT INTO items (id, library_id, media_type, title, rel_path, is_archive, file_size, created_at, updated_at)
+                 VALUES (?1, ?2, 'comic', ?3, ?4, 1, ?5, ?6, ?6)",
+                params![id, lib.id, title, rel, size, now],
+            )
+            .unwrap();
+        }
+        let col = create_comic_collection(&conn, &paths, &["a1".into(), "a2".into()], "Book").unwrap();
+        assert_eq!(col.volume_count, 2);
+        assert_eq!(col.file_size, 300);
+
+        // 追加第 3 卷
+        let col2 = append_comic_volumes_to_collection(&conn, &paths, &col.id, &["a3".into()]).unwrap();
+        assert_eq!(col2.volume_count, 3);
+        assert_eq!(col2.file_size, 600);
+
+        // 移出第 1 卷后剩 2 卷，合集继续保留
+        let after_rm1 = remove_volume_from_collection(&conn, &paths, &col.id, "a1").unwrap().unwrap();
+        assert_eq!(after_rm1.volume_count, 2);
+        assert_eq!(after_rm1.file_size, 500);
+
+        // 再移出 1 卷后只剩 1 卷，自动解散合集并还原所有独立卡片
+        let after_rm2 = remove_volume_from_collection(&conn, &paths, &col.id, "a2").unwrap();
+        assert!(after_rm2.is_none());
+        let shelf = query_items(
+            &conn,
+            &paths,
+            &ItemQuery {
+                media_type: Some("comic".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(shelf.len(), 3);
     }
 
     #[test]

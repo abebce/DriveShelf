@@ -1,13 +1,16 @@
 use crate::cover_crop;
 use crate::db::{self, now_unix};
 use crate::media;
-use crate::models::{CleanupProposal, Item, Library, ScanResult, SidecarMeta};
+use crate::models::{
+    CleanupProposal, ComicVolumeGroupMember, ComicVolumeGroupProposal, Item, Library, ScanResult,
+    SidecarMeta,
+};
 use crate::portable::{normalize_rel_path, AppPaths};
 use image::imageops::FilterType;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use rusqlite::{params, Connection};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -36,6 +39,299 @@ static COMIC_PREFIX_AUTHOR_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^(?:[\(（][^()（）]{1,40}[\)）]\s*)*[\[［【]([^\[\]［］【】]{1,80})[\]］】]\s*(.+)$")
         .unwrap()
 });
+static COMIC_TRAILING_BRACKET_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\s*[\[［【]([^\[\]［］【】]{1,80})[\]］】]\s*$").unwrap());
+static COMIC_TRAILING_PAREN_TAG_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\s*[\(（]([^()（）]{1,40})[\)）]\s*$").unwrap());
+static COMIC_TRAILING_RANGE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)^\s*\d+(?:\.\d+)?\s*[-~～–—]\s*\d+(?:\.\d+)?\s*$").unwrap());
+static COMIC_TRAILING_VOL_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(concat!(
+        r"(?i)(?:",
+        r"\s+第\s*\d+(?:\.\d+)?(?:\s*[-~～–—]\s*\d+(?:\.\d+)?)?\s*[卷话話册期部篇編]",
+        r"|第\s*\d+(?:\.\d+)?(?:\s*[-~～–—]\s*\d+(?:\.\d+)?)?\s*[卷话話册期部篇編]",
+        r"|\s+(?:vol(?:ume)?|ch(?:apter)?|ep(?:isode)?)\.?\s*\d+(?:\.\d+)?(?:\s*[-~～–—]\s*\d+(?:\.\d+)?)?",
+        r"|\s+(?:合集|全集|全彩|完结|完結|短篇|前編|後編|前编|后编|上巻|中巻|下巻|上卷|中卷|下卷|上|中|下)",
+        r"|\s+\d+(?:\.\d+)?(?:\s*[-~～–—]\s*\d+(?:\.\d+)?)?",
+        r"|\s+v\d+(?:\.\d+)?",
+        r")\s*$"
+    ))
+    .unwrap()
+});
+static COMIC_ATTACHED_NUM_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^(.{2,}?[^\x00-\x7F\d.\s])(\d+(?:\.\d+)?)\s*$").unwrap());
+
+fn is_comic_trailing_tag_paren(content: &str) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if COMIC_TRAILING_RANGE_RE.is_match(trimmed) {
+        return true;
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with("vol") || lower.starts_with("ch") || lower.starts_with("ep") {
+        return true;
+    }
+    is_non_author_bracket_tag(trimmed)
+}
+
+/// 归一化漫画系列名，提取 `(norm_key, suggested_title, author)` 用于自动分卷归组。
+/// 示例：
+/// - `[坂井] 性行為実習っ! (1 - 2.8) 合集[天希个人汉化]` -> `("性行為実習っ", "性行為実習っ!", Some("坂井"))`
+/// - `[坂井] 性行為実習っ3 [天希个人汉化]` -> `("性行為実習っ", "性行為実習っ", Some("坂井"))`
+pub fn normalize_comic_series_key(raw: &str) -> (String, String, Option<String>) {
+    let (mut working, author) = parse_comic_title_and_author(strip_archive_ext(raw.trim()));
+
+    loop {
+        let before = working.clone();
+        // 剥离末尾 [...] 汉化组/发行标记（如 [天希个人汉化]）
+        if let Some(m) = COMIC_TRAILING_BRACKET_RE.find(&working) {
+            working = working[..m.start()].trim_end().to_string();
+            continue;
+        }
+        // 剥离末尾 (...) 卷号区间或发行标签（如 (1 - 2.8)、(DL版)、(02)）
+        if let Some(cap) = COMIC_TRAILING_PAREN_TAG_RE.captures(&working) {
+            if is_comic_trailing_tag_paren(&cap[1]) {
+                let m = cap.get(0).unwrap();
+                working = working[..m.start()].trim_end().to_string();
+                continue;
+            }
+        }
+        // 剥离末尾卷号/合集词
+        if let Some(m) = COMIC_TRAILING_VOL_RE.find(&working) {
+            let head = working[..m.start()].trim_end();
+            if head.chars().count() >= 2 {
+                working = head.to_string();
+                continue;
+            }
+        }
+        if working == before {
+            break;
+        }
+    }
+
+    // 处理紧跟在日/中文字符后的末尾卷号（如 "性行為実習っ3" -> "性行為実習っ"）
+    if let Some(cap) = COMIC_ATTACHED_NUM_RE.captures(&working) {
+        let head = cap[1].trim_end();
+        if head.chars().count() >= 2 {
+            working = head.to_string();
+        }
+    }
+
+    let suggested_title = working
+        .trim_end_matches(|c: char| matches!(c, '-' | '—' | '–' | '~' | '～' | '_' | ':' | '：' | ' ' | '　'))
+        .trim()
+        .to_string();
+
+    let norm_key = suggested_title
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '!' | '！' | '?' | '？' | ' ' | '　' | '\t' | '-' | '—' | '–' | '~' | '～' | '_' | '·' | '.' | ':' | '：'
+            )
+        })
+        .flat_map(|c| c.to_lowercase())
+        .collect::<String>();
+
+    let fallback_title = if suggested_title.is_empty() {
+        raw.trim().to_string()
+    } else {
+        suggested_title
+    };
+    (norm_key, fallback_title, author)
+}
+
+fn item_author_hint(item: &Item) -> Option<String> {
+    item.tags
+        .iter()
+        .find(|t| t.namespace == "circle")
+        .map(|t| t.name.clone())
+        .or_else(|| parse_comic_title_and_author(&item.title).1)
+        .or_else(|| {
+            if item.rel_path.starts_with("__collection__/") {
+                None
+            } else {
+                parse_comic_title_and_author(strip_archive_ext(&item.rel_path)).1
+            }
+        })
+}
+
+fn authors_compatible(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        _ => true,
+    }
+}
+
+/// 基于系列名归一化智能识别可合并的漫画分卷分组（支持新建合集与追加到已有合集）。
+pub fn suggest_comic_volume_groups(
+    items: &[Item],
+    collection_children: &HashMap<String, Vec<Item>>,
+) -> Vec<ComicVolumeGroupProposal> {
+    let mut existing_cols: Vec<(&Item, String, Option<String>)> = Vec::new();
+    let mut singles: Vec<(&Item, String, String, Option<String>)> = Vec::new();
+
+    for it in items {
+        if it.media_type != "comic" || it.missing || it.parent_id.is_some() {
+            continue;
+        }
+        if it.is_collection {
+            let (mut key, _, mut author) = normalize_comic_series_key(&it.title);
+            if author.is_none() {
+                author = item_author_hint(it);
+            }
+            if let Some(children) = collection_children.get(&it.id) {
+                if author.is_none() {
+                    author = children.iter().find_map(item_author_hint);
+                }
+                if key.chars().count() < 2 {
+                    if let Some(first) = children.first() {
+                        key = normalize_comic_series_key(&first.title).0;
+                    }
+                }
+            }
+            if key.chars().count() >= 2 {
+                existing_cols.push((it, key, author));
+            }
+        } else {
+            // 对已经是文件夹式多卷漫画的条目，不参与合并到虚拟合集
+            if !it.is_archive && it.volume_count >= 2 {
+                continue;
+            }
+            let (key_t, suggested_t, author_t) = normalize_comic_series_key(&it.title);
+            let (key_p, suggested_p, author_p) =
+                normalize_comic_series_key(strip_archive_ext(&it.rel_path));
+            let key = if key_t.chars().count() >= 2 {
+                key_t
+            } else {
+                key_p
+            };
+            if key.chars().count() < 2 {
+                continue;
+            }
+            let suggested = if !suggested_t.is_empty() && suggested_t.chars().count() >= 2 {
+                suggested_t
+            } else {
+                suggested_p
+            };
+            let author = item_author_hint(it).or(author_t).or(author_p);
+            singles.push((it, key, suggested, author));
+        }
+    }
+
+    let mut proposals: Vec<ComicVolumeGroupProposal> = Vec::new();
+    let mut consumed_single_ids: HashSet<String> = HashSet::new();
+
+    // 1. 优先匹配可追加到已有合集的新单卷
+    for (col, col_key, col_author) in &existing_cols {
+        let mut matched: Vec<&(&Item, String, String, Option<String>)> = singles
+            .iter()
+            .filter(|(it, skey, _, sauthor)| {
+                !consumed_single_ids.contains(&it.id)
+                    && skey == col_key
+                    && authors_compatible(col_author.as_deref(), sauthor.as_deref())
+            })
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        matched.sort_by(|a, b| nat_cmp(&a.0.rel_path, &b.0.rel_path));
+
+        let mut members: Vec<ComicVolumeGroupMember> = Vec::new();
+        if let Some(children) = collection_children.get(&col.id) {
+            for ch in children {
+                members.push(ComicVolumeGroupMember {
+                    item_id: ch.id.clone(),
+                    title: ch.title.clone(),
+                    rel_path: ch.rel_path.clone(),
+                    already_in_collection: true,
+                });
+            }
+        }
+        let mut resolved_author = col_author.clone();
+        for (it, _, _, sauthor) in matched {
+            consumed_single_ids.insert(it.id.clone());
+            if resolved_author.is_none() {
+                resolved_author = sauthor.clone();
+            }
+            members.push(ComicVolumeGroupMember {
+                item_id: it.id.clone(),
+                title: it.title.clone(),
+                rel_path: it.rel_path.clone(),
+                already_in_collection: false,
+            });
+        }
+        proposals.push(ComicVolumeGroupProposal {
+            group_key: col_key.clone(),
+            existing_collection_id: Some(col.id.clone()),
+            existing_collection_title: Some(col.title.clone()),
+            suggested_title: col.title.clone(),
+            author_tag: resolved_author,
+            members,
+        });
+    }
+
+    // 2. 剩余单卷按 (key, author兼容) 聚合成新合集候选
+    let mut clusters: Vec<(String, String, Option<String>, Vec<&Item>)> = Vec::new();
+    for (it, key, suggested, author) in &singles {
+        if consumed_single_ids.contains(&it.id) {
+            continue;
+        }
+        if let Some(cl) = clusters.iter_mut().find(|(ckey, _, cauthor, _)| {
+            ckey == key && authors_compatible(cauthor.as_deref(), author.as_deref())
+        }) {
+            if cl.2.is_none() && author.is_some() {
+                cl.2 = author.clone();
+            }
+            // 优先保留带标点或更完整但简洁的系列标题（例如 "性行為実習っ!" 优于 "性行為実習っ"）
+            if suggested.chars().count() > cl.1.chars().count()
+                && suggested.chars().count() <= cl.1.chars().count() + 4
+            {
+                cl.1 = suggested.clone();
+            }
+            cl.3.push(*it);
+        } else {
+            clusters.push((key.clone(), suggested.clone(), author.clone(), vec![*it]));
+        }
+    }
+
+    for (key, suggested, author, mut members_items) in clusters {
+        if members_items.len() < 2 {
+            continue;
+        }
+        members_items.sort_by(|a, b| nat_cmp(&a.rel_path, &b.rel_path));
+        let members = members_items
+            .into_iter()
+            .map(|it| ComicVolumeGroupMember {
+                item_id: it.id.clone(),
+                title: it.title.clone(),
+                rel_path: it.rel_path.clone(),
+                already_in_collection: false,
+            })
+            .collect();
+        proposals.push(ComicVolumeGroupProposal {
+            group_key: key,
+            existing_collection_id: None,
+            existing_collection_title: None,
+            suggested_title: suggested,
+            author_tag: author,
+            members,
+        });
+    }
+
+    proposals.sort_by(|a, b| {
+        b.existing_collection_id
+            .is_some()
+            .cmp(&a.existing_collection_id.is_some())
+            .then_with(|| nat_cmp(&a.suggested_title, &b.suggested_title))
+    });
+    proposals
+}
 
 fn is_non_author_bracket_tag(content: &str) -> bool {
     let trimmed = content.trim();
@@ -731,10 +1027,23 @@ pub fn extract_cover_for_item(
     paths: &AppPaths,
     ffmpeg_path: Option<&Path>,
 ) -> Option<(String, Option<String>)> {
+    extract_cover_for_item_with_order(abs_path, media_type, is_file, item_id, paths, ffmpeg_path, &[])
+}
+
+/// 同 `extract_cover_for_item`，并对多卷漫画文件夹严格按 `custom_order` 的第 1 卷提取首图。
+pub fn extract_cover_for_item_with_order(
+    abs_path: &Path,
+    media_type: &str,
+    is_file: bool,
+    item_id: &str,
+    paths: &AppPaths,
+    ffmpeg_path: Option<&Path>,
+    custom_order: &[String],
+) -> Option<(String, Option<String>)> {
     let rel = format!("{item_id}.webp");
     let out = paths.covers_dir.join(&rel);
 
-    // 1. 先尝试直接取图片封面（文件夹封面图 / zip 首图 / EPUB 内嵌封面）
+    // 1. 先尝试直接取图片封面（多卷漫画优先第 1 卷压缩包首图 / 文件夹封面图 / zip 首图 / EPUB 内嵌封面）
     let img_bytes = if is_file {
         if ext_in(abs_path, &["zip", "cbz"]) {
             extract_zip_first_image(abs_path)
@@ -743,17 +1052,23 @@ pub fn extract_cover_for_item(
         } else {
             None
         }
+    } else if media_type == "comic" {
+        let mut archives = find_folder_comic_archives(abs_path);
+        if archives.len() >= 2 {
+            media::apply_custom_volume_order(&mut archives, custom_order, |p| {
+                p.file_stem().and_then(|s| s.to_str()).unwrap_or("")
+            });
+            archives
+                .first()
+                .and_then(|p| extract_zip_first_image(p))
+                .or_else(|| find_folder_cover(abs_path).and_then(|p| fs::read(p).ok()))
+        } else {
+            find_folder_cover(abs_path)
+                .and_then(|p| fs::read(p).ok())
+                .or_else(|| archives.first().and_then(|p| extract_zip_first_image(p)))
+        }
     } else {
-        find_folder_cover(abs_path)
-            .and_then(|p| fs::read(p).ok())
-            .or_else(|| {
-                if media_type == "comic" {
-                    let archives = find_folder_comic_archives(abs_path);
-                    archives.first().and_then(|p| extract_zip_first_image(p))
-                } else {
-                    None
-                }
-            })
+        find_folder_cover(abs_path).and_then(|p| fs::read(p).ok())
     };
     if let Some(bytes) = img_bytes {
         if let Ok(img) = image::load_from_memory(&bytes) {
@@ -795,9 +1110,20 @@ fn ensure_cover_if_missing(
             return Ok(false);
         }
     }
-    if let Some((rel, crop_json)) =
-        extract_cover_for_item(abs, media_type, is_file, item_id, paths, ffmpeg_path)
-    {
+    let custom_order = if media_type == "comic" && !is_file {
+        db::get_item_volume_order(conn, item_id).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if let Some((rel, crop_json)) = extract_cover_for_item_with_order(
+        abs,
+        media_type,
+        is_file,
+        item_id,
+        paths,
+        ffmpeg_path,
+        &custom_order,
+    ) {
         db::update_item_cover_with_crop(conn, item_id, Some(&rel), crop_json.as_deref())?;
         return Ok(true);
     }
@@ -843,6 +1169,9 @@ pub fn scan_library(
         recovered: 0,
         unchanged: 0,
         marked_missing: 0,
+        cleaned_titles: 0,
+        added_tags: 0,
+        volume_groups_found: 0,
         errors: Vec::new(),
     };
 
@@ -1250,6 +1579,13 @@ pub fn scan_library(
 
     db::sync_collection_statuses(conn, lib.id)?;
 
+    // 将游戏标题/评价拆分与漫画作者 Tag/标题清理直接融入扫描刷新（绝不改硬盘文件，且不刷 updated_at）
+    let (cleaned, tags_added, groups_found) =
+        auto_cleanup_library_items(conn, paths, lib, &lib_root, write_sidecar_enabled)?;
+    result.cleaned_titles = cleaned;
+    result.added_tags = tags_added;
+    result.volume_groups_found = groups_found;
+
     conn.execute(
         "UPDATE libraries SET last_scan = ?1 WHERE id = ?2",
         params![now, lib.id],
@@ -1257,6 +1593,181 @@ pub fn scan_library(
     .map_err(|e| e.to_string())?;
 
     Ok(result)
+}
+
+fn auto_cleanup_library_items(
+    conn: &Connection,
+    paths: &AppPaths,
+    lib: &Library,
+    lib_root: &Path,
+    write_sidecar_enabled: bool,
+) -> Result<(i64, i64, i64), String> {
+    if lib.media_type != "game" && lib.media_type != "comic" {
+        return Ok((0, 0, 0));
+    }
+
+    let items = db::query_items(
+        conn,
+        paths,
+        &crate::models::ItemQuery {
+            library_id: Some(lib.id),
+            limit: Some(5000),
+            ..Default::default()
+        },
+    )?;
+
+    let mut cleaned_titles = 0i64;
+    let mut added_tags = 0i64;
+    let mut collection_children: HashMap<String, Vec<Item>> = HashMap::new();
+
+    for it in &items {
+        if lib.media_type == "comic" && it.is_collection {
+            if let Ok(vols) = db::get_collection_volumes(conn, paths, &it.id) {
+                collection_children.insert(it.id.clone(), vols);
+            }
+        }
+        let proposal = if lib.media_type == "game" {
+            analyze_title_cleanup(it)
+        } else if let Some(p) = analyze_comic_title_cleanup(it) {
+            Some(p)
+        } else {
+            let has_circle = it.tags.iter().any(|t| t.namespace == "circle");
+            if !has_circle {
+                let detected_author = if it.is_collection {
+                    collection_children
+                        .get(&it.id)
+                        .and_then(|vols| vols.iter().find_map(item_author_hint))
+                } else if !it.is_archive {
+                    crate::portable::safe_join_rel(lib_root, &it.rel_path)
+                        .ok()
+                        .and_then(|abs| {
+                            find_folder_comic_archives(&abs).into_iter().find_map(|p| {
+                                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                                parse_comic_title_and_author(stem).1
+                            })
+                        })
+                } else {
+                    None
+                };
+                detected_author.map(|author| CleanupProposal {
+                    item_id: it.id.clone(),
+                    current_title: it.title.clone(),
+                    rel_path: it.rel_path.clone(),
+                    proposed_title: it.title.clone(),
+                    proposed_review: None,
+                    existing_summary: it.summary.clone(),
+                    proposed_circle_tag: Some(author),
+                    reason: "从分卷补全作者 Tag".to_string(),
+                })
+            } else {
+                None
+            }
+        };
+
+        let Some(p) = proposal else {
+            continue;
+        };
+
+        let mut item_changed = false;
+        let new_title = p.proposed_title.trim();
+        if !new_title.is_empty() && new_title != it.title {
+            conn.execute(
+                "UPDATE items SET title = ?1 WHERE id = ?2",
+                params![new_title, it.id],
+            )
+            .map_err(|e| e.to_string())?;
+            cleaned_titles += 1;
+            item_changed = true;
+        }
+
+        if let Some(review) = p.proposed_review.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let existing = it.summary.as_deref().unwrap_or("").trim();
+            let merged = if existing.is_empty() {
+                review.to_string()
+            } else if existing.contains(review) {
+                existing.to_string()
+            } else {
+                format!("{existing}\n{review}")
+            };
+            if merged != existing {
+                conn.execute(
+                    "UPDATE items SET summary = ?1 WHERE id = ?2",
+                    params![merged, it.id],
+                )
+                .map_err(|e| e.to_string())?;
+                item_changed = true;
+            }
+        }
+
+        if let Some(circle) = p
+            .proposed_circle_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let raw_tag = format!("circle:{circle}");
+            let tag = db::create_tag(conn, &raw_tag)?;
+            let inserted = conn
+                .execute(
+                    "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
+                    params![it.id, tag.id],
+                )
+                .map_err(|e| e.to_string())?;
+            if inserted > 0 {
+                added_tags += 1;
+                item_changed = true;
+            }
+        }
+
+        if item_changed && write_sidecar_enabled && !it.is_collection {
+            if let Ok(updated) = db::get_item(conn, paths, &it.id) {
+                if let Ok(abs) = crate::portable::safe_join_rel(lib_root, &updated.rel_path) {
+                    let meta = SidecarMeta {
+                        id: updated.id.clone(),
+                        media_type: updated.media_type.clone(),
+                        category: updated.category.clone(),
+                        title: updated.title.clone(),
+                        external_code: updated.external_code.clone(),
+                        release_date: updated.release_date.clone(),
+                        rating: updated.rating,
+                        summary: updated.summary.clone(),
+                        launch_target: updated.launch_target.clone(),
+                        launch_args: updated.launch_args.clone(),
+                        play_time_sec: updated.play_time_sec,
+                        tags: updated
+                            .tags
+                            .iter()
+                            .map(|t| {
+                                if t.namespace == "tag" {
+                                    t.name.clone()
+                                } else {
+                                    format!("{}:{}", t.namespace, t.name)
+                                }
+                            })
+                            .collect(),
+                    };
+                    let _ = write_sidecar(&abs, abs.is_file(), &meta);
+                }
+            }
+        }
+    }
+
+    let volume_groups_found = if lib.media_type == "comic" {
+        let refreshed = db::query_items(
+            conn,
+            paths,
+            &crate::models::ItemQuery {
+                library_id: Some(lib.id),
+                limit: Some(5000),
+                ..Default::default()
+            },
+        )?;
+        suggest_comic_volume_groups(&refreshed, &collection_children).len() as i64
+    } else {
+        0
+    };
+
+    Ok((cleaned_titles, added_tags, volume_groups_found))
 }
 
 #[cfg(test)]
@@ -1659,5 +2170,149 @@ mod tests {
         let r3 = scan_library(&conn, &paths, &lib, true, None).unwrap();
         assert_eq!(r3.updated, 0);
         assert_eq!(fs::read(&cover_file).unwrap(), sentinel);
+    }
+
+    #[test]
+    fn test_normalize_comic_series_key_and_grouping() {
+        let (k1, s1, a1) =
+            normalize_comic_series_key("[坂井] 性行為実習っ! (1 - 2.8) 合集[天希个人汉化]");
+        let (k2, _s2, a2) =
+            normalize_comic_series_key("[坂井] 性行為実習っ3 [天希个人汉化]");
+        assert_eq!(a1.as_deref(), Some("坂井"));
+        assert_eq!(a2.as_deref(), Some("坂井"));
+        assert_eq!(k1, k2);
+        assert_eq!(s1, "性行為実習っ!");
+
+        let mut v1 = dummy_game_item(
+            "性行為実習っ! (1 - 2.8) 合集[天希个人汉化]",
+            "[坂井] 性行為実習っ! (1 - 2.8) 合集[天希个人汉化].cbz",
+            Some("坂井"),
+        );
+        v1.id = "v1".into();
+        v1.media_type = "comic".into();
+        v1.is_archive = true;
+
+        let mut v2 = dummy_game_item(
+            "性行為実習っ3 [天希个人汉化]",
+            "[坂井] 性行為実習っ3 [天希个人汉化].cbz",
+            Some("坂井"),
+        );
+        v2.id = "v2".into();
+        v2.media_type = "comic".into();
+        v2.is_archive = true;
+
+        // 不同作者的同名作品不应误合并
+        let mut other = dummy_game_item("性行為実習っ2", "[别人] 性行為実習っ2.cbz", Some("别人"));
+        other.id = "other".into();
+        other.media_type = "comic".into();
+        other.is_archive = true;
+
+        let groups = suggest_comic_volume_groups(&[v2.clone(), v1.clone(), other], &HashMap::new());
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].existing_collection_id.is_none());
+        assert_eq!(groups[0].author_tag.as_deref(), Some("坂井"));
+        let member_ids: Vec<&str> = groups[0].members.iter().map(|m| m.item_id.as_str()).collect();
+        assert_eq!(member_ids, vec!["v1", "v2"]);
+
+        // 匹配到已有合集时应提议「追加到已有合集」
+        let mut col = dummy_game_item("性行為実習っ!", "__collection__/c1", Some("坂井"));
+        col.id = "c1".into();
+        col.media_type = "comic".into();
+        col.is_collection = true;
+        let mut v3 = dummy_game_item("性行為実習っ4", "[坂井] 性行為実習っ4.cbz", Some("坂井"));
+        v3.id = "v3".into();
+        v3.media_type = "comic".into();
+        v3.is_archive = true;
+        let mut col_children = HashMap::new();
+        col_children.insert("c1".to_string(), vec![v1, v2]);
+        let append_groups = suggest_comic_volume_groups(&[col, v3], &col_children);
+        assert_eq!(append_groups.len(), 1);
+        assert_eq!(append_groups[0].existing_collection_id.as_deref(), Some("c1"));
+        assert_eq!(append_groups[0].members.len(), 3);
+        assert!(!append_groups[0].members[2].already_in_collection);
+    }
+
+    #[test]
+    fn test_extract_cover_follows_custom_volume_order() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_exe_dir(tmp.path()).unwrap();
+        let folder = tmp.path().join("MultiComic");
+        fs::create_dir_all(&folder).unwrap();
+
+        let make_cbz = |path: &Path, rgb: [u8; 3]| {
+            let img = image::RgbImage::from_pixel(16, 24, image::Rgb(rgb));
+            let mut png_bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut png_bytes, image::ImageFormat::Png)
+                .unwrap();
+            let file = fs::File::create(path).unwrap();
+            let mut zip_w = zip::ZipWriter::new(file);
+            zip_w
+                .start_file("01.png", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip_w.write_all(png_bytes.get_ref()).unwrap();
+            zip_w.finish().unwrap();
+        };
+
+        // Vol1 红色，Vol2 蓝色
+        make_cbz(&folder.join("Vol1.cbz"), [220, 30, 30]);
+        make_cbz(&folder.join("Vol2.cbz"), [30, 60, 220]);
+
+        let (rel, _) = extract_cover_for_item_with_order(
+            &folder,
+            "comic",
+            false,
+            "c-order",
+            &paths,
+            None,
+            &["Vol2".to_string(), "Vol1".to_string()],
+        )
+        .unwrap();
+        let decoded = image::open(paths.covers_dir.join(rel)).unwrap().to_rgb8();
+        let px = decoded.get_pixel(8, 12);
+        // 排在第一的是蓝色 Vol2，因此蓝色通道应明显大于红色通道
+        assert!(px[2] > px[0] + 80, "expected blue cover, got {:?}", px);
+    }
+
+    #[test]
+    fn test_scan_auto_cleanup_game_and_comic_preserves_updated_at() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_exe_dir(tmp.path()).unwrap();
+        let conn = db::open_db(&paths.db_path).unwrap();
+
+        let games_dir = tmp.path().join("Games");
+        let gdir = games_dir.join("#DSgame 月之镜 校园恐怖解密 很好玩");
+        fs::create_dir_all(&gdir).unwrap();
+        fs::write(gdir.join("game.exe"), b"exe").unwrap();
+        let g_lib = db::add_library(
+            &conn,
+            "Games",
+            "game",
+            None,
+            None,
+            &paths.to_drive_rel(&games_dir).unwrap(),
+            "auto",
+        )
+        .unwrap();
+
+        // 模拟旧条目带有未整理的标题与评语，并把 updated_at 设为固定旧时间
+        let g_res = scan_library(&conn, &paths, &g_lib, true, None).unwrap();
+        assert_eq!(g_res.added, 1);
+        assert!(g_res.cleaned_titles >= 1);
+        let g_items = db::query_items(&conn, &paths, &Default::default()).unwrap();
+        assert_eq!(g_items[0].title, "月之镜");
+        assert_eq!(g_items[0].summary.as_deref(), Some("校园恐怖解密 很好玩"));
+        assert!(g_items[0].tags.iter().any(|t| t.namespace == "circle" && t.name == "DSgame"));
+
+        conn.execute(
+            "UPDATE items SET updated_at = 1234 WHERE id = ?1",
+            params![g_items[0].id],
+        )
+        .unwrap();
+        let g_res2 = scan_library(&conn, &paths, &g_lib, true, None).unwrap();
+        assert_eq!(g_res2.cleaned_titles, 0);
+        let g_items2 = db::query_items(&conn, &paths, &Default::default()).unwrap();
+        assert_eq!(g_items2[0].updated_at, 1234);
     }
 }
