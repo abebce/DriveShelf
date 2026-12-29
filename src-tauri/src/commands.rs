@@ -304,37 +304,103 @@ pub fn remove_library(state: State<'_, AppState>, library_id: i64) -> Result<(),
 }
 
 #[tauri::command]
-pub fn scan_library(state: State<'_, AppState>, library_id: i64) -> Result<ScanResult, String> {
-    let cfg = load_config_inner(&state.paths);
-    let ffmpeg = media::resolve_ffmpeg(&cfg.ffmpeg_path, &state.paths.tools_dir);
-    let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    let lib = db::get_library(&conn, library_id)?;
-    scanner::scan_library(
-        &conn,
-        &state.paths,
-        &lib,
-        cfg.write_sidecar,
-        ffmpeg.as_deref(),
-    )
-}
-
-#[tauri::command]
-pub fn scan_all_libraries(state: State<'_, AppState>) -> Result<Vec<ScanResult>, String> {
-    let cfg = load_config_inner(&state.paths);
-    let ffmpeg = media::resolve_ffmpeg(&cfg.ffmpeg_path, &state.paths.tools_dir);
-    let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    let libs = db::list_libraries(&conn)?;
-    let mut results = Vec::new();
-    for lib in libs.into_iter().filter(|l| l.enabled) {
-        results.push(scanner::scan_library(
+pub async fn scan_library(
+    app: tauri::AppHandle,
+    library_id: i64,
+) -> Result<ScanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let cfg = load_config_inner(&state.paths);
+        let ffmpeg = media::resolve_ffmpeg(&cfg.ffmpeg_path, &state.paths.tools_dir);
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        let lib = db::get_library(&conn, library_id)?;
+        let lib_name = lib.name.clone();
+        let app_for_prog = app.clone();
+        let mut on_progress = |cur: usize, total: usize, label: &str| {
+            let _ = app_for_prog.emit(
+                "scan-progress",
+                serde_json::json!({
+                    "library_name": lib_name,
+                    "current": cur,
+                    "total": total,
+                    "item": label,
+                }),
+            );
+        };
+        let (res, reordered_ids) = scanner::scan_library_with_progress(
             &conn,
             &state.paths,
             &lib,
             cfg.write_sidecar,
             ffmpeg.as_deref(),
-        )?);
-    }
-    Ok(results)
+            &mut on_progress,
+        )?;
+        if !reordered_ids.is_empty() {
+            if let Ok(mut cache) = state.comic_cache.lock() {
+                for id in &reordered_ids {
+                    cache.entries.remove(id);
+                }
+            }
+            for id in &reordered_ids {
+                let _ = refresh_comic_cover_from_first_volume(&conn, &state.paths, id, false);
+            }
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("扫描线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn scan_all_libraries(app: tauri::AppHandle) -> Result<Vec<ScanResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let cfg = load_config_inner(&state.paths);
+        let ffmpeg = media::resolve_ffmpeg(&cfg.ffmpeg_path, &state.paths.tools_dir);
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        let libs: Vec<_> = db::list_libraries(&conn)?
+            .into_iter()
+            .filter(|l| l.enabled)
+            .collect();
+        let mut results = Vec::new();
+        for lib in libs {
+            let lib_name = lib.name.clone();
+            let app_for_prog = app.clone();
+            let mut on_progress = |cur: usize, total: usize, label: &str| {
+                let _ = app_for_prog.emit(
+                    "scan-progress",
+                    serde_json::json!({
+                        "library_name": lib_name,
+                        "current": cur,
+                        "total": total,
+                        "item": label,
+                    }),
+                );
+            };
+            let (res, reordered_ids) = scanner::scan_library_with_progress(
+                &conn,
+                &state.paths,
+                &lib,
+                cfg.write_sidecar,
+                ffmpeg.as_deref(),
+                &mut on_progress,
+            )?;
+            if !reordered_ids.is_empty() {
+                if let Ok(mut cache) = state.comic_cache.lock() {
+                    for id in &reordered_ids {
+                        cache.entries.remove(id);
+                    }
+                }
+                for id in &reordered_ids {
+                    let _ = refresh_comic_cover_from_first_volume(&conn, &state.paths, id, false);
+                }
+            }
+            results.push(res);
+        }
+        Ok(results)
+    })
+    .await
+    .map_err(|e| format!("扫描线程异常: {e}"))?
 }
 
 #[tauri::command]

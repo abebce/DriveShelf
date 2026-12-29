@@ -119,6 +119,7 @@ export interface ScanResult {
   cleaned_titles?: number
   added_tags?: number
   volume_groups_found?: number
+  reordered_collections?: number
   errors: string[]
 }
 

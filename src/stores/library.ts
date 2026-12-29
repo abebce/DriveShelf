@@ -97,6 +97,7 @@ export const useLibraryStore = defineStore('library', () => {
   const activeCoverCrop = ref<{ itemTitle: string; sourceInfo: CoverSourceInfo } | null>(null)
   const coverVersion = ref(0)
   const scanning = ref(false)
+  const scanProgressText = ref('')
   const loading = ref(false)
   const toast = ref<{ message: string; type: 'info' | 'error' | 'success' } | null>(null)
 
@@ -208,6 +209,15 @@ export const useLibraryStore = defineStore('library', () => {
             target.play_time_sec = play_time_sec
           }
         }).catch(() => {})
+        listen<{ library_name: string; current: number; total: number }>(
+          'scan-progress',
+          (event) => {
+            const { library_name, current, total } = event.payload
+            if (scanning.value) {
+              scanProgressText.value = `${library_name} ${current}/${total}`
+            }
+          },
+        ).catch(() => {})
       }
       const [env, cfg, libs] = await Promise.all([
         invoke<EnvironmentInfo>('get_env_info'),
@@ -272,6 +282,7 @@ export const useLibraryStore = defineStore('library', () => {
       return
     }
     scanning.value = true
+    scanProgressText.value = '准备中...'
     try {
       const results = await invoke<ScanResult[]>('scan_all_libraries')
       const added = results.reduce((s, r) => s + r.added, 0)
@@ -279,11 +290,15 @@ export const useLibraryStore = defineStore('library', () => {
       const updated = results.reduce((s, r) => s + r.updated, 0)
       const cleaned = results.reduce((s, r) => s + (r.cleaned_titles ?? 0), 0)
       const tagsAdded = results.reduce((s, r) => s + (r.added_tags ?? 0), 0)
+      const reordered = results.reduce((s, r) => s + (r.reordered_collections ?? 0), 0)
       const groupsFound = results.reduce((s, r) => s + (r.volume_groups_found ?? 0), 0)
       const errs = results.flatMap((r) => r.errors)
       const parts = [`新增 ${added}`, `更新 ${updated}`, `找回 ${recovered}`]
       if (cleaned > 0 || tagsAdded > 0) {
-        parts.push(`自动整理标题 ${cleaned} / 标签 ${tagsAdded}`)
+        parts.push(`整理标题 ${cleaned} / 标签 ${tagsAdded}`)
+      }
+      if (reordered > 0) {
+        parts.push(`纠正分卷排序 ${reordered} 组`)
       }
       if (groupsFound > 0) {
         parts.push(`发现 ${groupsFound} 组可合并分卷`)
@@ -293,7 +308,7 @@ export const useLibraryStore = defineStore('library', () => {
       } else {
         showToast(`刷新完成：${parts.join('，')}`, 'success')
       }
-      if (added > 0 || updated > 0) {
+      if (added > 0 || updated > 0 || reordered > 0) {
         coverVersion.value += 1
       }
       await refreshAll()
@@ -301,6 +316,7 @@ export const useLibraryStore = defineStore('library', () => {
       showToast(`扫描失败: ${String(e)}`, 'error')
     } finally {
       scanning.value = false
+      scanProgressText.value = ''
     }
   }
 
@@ -1078,6 +1094,7 @@ export const useLibraryStore = defineStore('library', () => {
     activeCoverCrop,
     coverVersion,
     scanning,
+    scanProgressText,
     loading,
     toast,
     clearFilters,

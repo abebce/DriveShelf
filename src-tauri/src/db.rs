@@ -275,6 +275,13 @@ fn migrate_comic_collection_columns(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("迁移 volume_order_json 列失败: {e}"))?;
     }
+    if !item_cols.contains("volume_order_locked") {
+        conn.execute(
+            "ALTER TABLE items ADD COLUMN volume_order_locked INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("迁移 volume_order_locked 列失败: {e}"))?;
+    }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_items_parent_id ON items(parent_id)",
         [],
@@ -1206,10 +1213,50 @@ pub fn query_items(
         .map_err(|e| format!("映射结果失败: {e}"))?;
 
     let mut items = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-    for item in &mut items {
-        item.tags = get_item_tags(conn, &item.id)?;
-    }
+    batch_load_item_tags(conn, &mut items)?;
     Ok(items)
+}
+
+/// 批量加载所有条目的标签，消除列表查询 N+1 SQL 瓶颈。
+fn batch_load_item_tags(conn: &Connection, items: &mut [Item]) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let idx_map: std::collections::HashMap<String, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| (it.id.clone(), i))
+        .collect();
+    let mut stmt = conn
+        .prepare(
+            "SELECT it.item_id, t.id, t.namespace, t.name, t.sort_order
+             FROM item_tags it
+             JOIN tags t ON t.id = it.tag_id
+             ORDER BY CASE t.namespace WHEN 'circle' THEN 0 WHEN 'series' THEN 1 ELSE 2 END,
+                      t.sort_order ASC, t.id ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Tag {
+                    id: r.get(1)?,
+                    namespace: r.get(2)?,
+                    name: r.get(3)?,
+                    count: 1,
+                    sort_order: r.get(4)?,
+                },
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let (item_id, tag) = row.map_err(|e| e.to_string())?;
+        if let Some(&idx) = idx_map.get(&item_id) {
+            items[idx].tags.push(tag);
+        }
+    }
+    Ok(())
 }
 
 pub fn get_item(conn: &Connection, paths: &AppPaths, item_id: &str) -> Result<Item, String> {
@@ -1581,8 +1628,36 @@ pub fn get_item_volume_order(conn: &Connection, item_id: &str) -> Result<Vec<Str
         .unwrap_or_default())
 }
 
-/// 持久化普通文件夹型多卷漫画的自定义卷顺序（卷名列表）。
+/// 检查某多卷漫画/合集是否已被用户手动拖动锁定顺序。
+pub fn is_volume_order_locked(conn: &Connection, item_id: &str) -> Result<bool, String> {
+    let v: Option<i64> = conn
+        .query_row(
+            "SELECT volume_order_locked FROM items WHERE id = ?1",
+            params![item_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(v.unwrap_or(0) != 0)
+}
+
+/// 持久化普通文件夹型多卷漫画的自定义卷顺序（用户手动拖动，标记锁定）。
 pub fn set_item_volume_order(
+    conn: &Connection,
+    item_id: &str,
+    ordered_names: &[String],
+) -> Result<(), String> {
+    let json = serde_json::to_string(ordered_names).map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE items SET volume_order_json = ?1, volume_order_locked = 1 WHERE id = ?2",
+        params![json, item_id],
+    )
+    .map_err(|e| format!("保存文件夹分卷顺序失败: {e}"))?;
+    Ok(())
+}
+
+/// 自动纠正未锁定文件夹型多卷漫画的卷顺序（不设置锁定标记）。
+pub fn set_item_volume_order_auto(
     conn: &Connection,
     item_id: &str,
     ordered_names: &[String],
@@ -1592,7 +1667,7 @@ pub fn set_item_volume_order(
         "UPDATE items SET volume_order_json = ?1 WHERE id = ?2",
         params![json, item_id],
     )
-    .map_err(|e| format!("保存文件夹分卷顺序失败: {e}"))?;
+    .map_err(|e| format!("自动保存文件夹分卷顺序失败: {e}"))?;
     Ok(())
 }
 
@@ -1643,7 +1718,9 @@ pub fn create_comic_collection(
         children.push(item);
     }
 
-    children.sort_by(|a, b| crate::scanner::nat_cmp(&a.rel_path, &b.rel_path));
+    children.sort_by(|a, b| {
+        crate::scanner::comic_volume_sort_cmp(&a.title, &a.rel_path, &b.title, &b.rel_path)
+    });
     let first = &children[0];
     let collection_id = uuid::Uuid::new_v4().to_string();
     let clean_title = if title.trim().is_empty() {
@@ -1812,11 +1889,29 @@ pub fn get_collection_volumes(
     Ok(out)
 }
 
-/// 调整合集内各分卷的先后顺序。
+/// 调整合集内各分卷的先后顺序（用户手动拖动，标记锁定）。
 pub fn reorder_collection_volumes(
     conn: &Connection,
     collection_id: &str,
     ordered_child_ids: &[String],
+) -> Result<(), String> {
+    reorder_collection_volumes_inner(conn, collection_id, ordered_child_ids, true)
+}
+
+/// 刷新时自动纠正未锁定合集的分卷顺序（不设置锁定标记）。
+pub fn reorder_collection_volumes_auto(
+    conn: &Connection,
+    collection_id: &str,
+    ordered_child_ids: &[String],
+) -> Result<(), String> {
+    reorder_collection_volumes_inner(conn, collection_id, ordered_child_ids, false)
+}
+
+fn reorder_collection_volumes_inner(
+    conn: &Connection,
+    collection_id: &str,
+    ordered_child_ids: &[String],
+    lock_order: bool,
 ) -> Result<(), String> {
     let existing: Vec<String> = {
         let mut stmt = conn
@@ -1850,6 +1945,13 @@ pub fn reorder_collection_volumes(
             params![(idx as i64) + 1, child_id, collection_id],
         )
         .map_err(|e| format!("更新分卷顺序失败: {e}"))?;
+    }
+    if lock_order {
+        tx.execute(
+            "UPDATE items SET volume_order_locked = 1 WHERE id = ?1",
+            params![collection_id],
+        )
+        .map_err(|e| format!("锁定合集分卷顺序失败: {e}"))?;
     }
     tx.commit().map_err(|e| format!("提交分卷排序失败: {e}"))?;
     Ok(())
@@ -1923,7 +2025,9 @@ pub fn append_comic_volumes_to_collection(
         return Ok(collection);
     }
 
-    to_add.sort_by(|a, b| crate::scanner::nat_cmp(&a.rel_path, &b.rel_path));
+    to_add.sort_by(|a, b| {
+        crate::scanner::comic_volume_sort_cmp(&a.title, &a.rel_path, &b.title, &b.rel_path)
+    });
 
     let base_order = existing_children.len() as i64;
     let total_count = (existing_children.len() + to_add.len()) as i64;

@@ -108,7 +108,7 @@ const exeCandidates = ref<string[]>([])
 const loadingExes = ref(false)
 
 // Comic multi-volume list & management
-const comicVolumes = ref<{ id?: string; title: string }[]>([])
+const comicVolumes = ref<{ id?: string; title: string; rawName?: string }[]>([])
 const loadingVolumes = ref(false)
 const confirmSplit = ref(false)
 const confirmRemoveVolId = ref<string | null>(null)
@@ -174,10 +174,10 @@ async function refreshComicVolumes(item: Item) {
   try {
     if (item.is_collection && props.loadComicVolumes) {
       const children = await props.loadComicVolumes(item.id)
-      comicVolumes.value = children.map((c) => ({ id: c.id, title: c.title }))
+      comicVolumes.value = children.map((c) => ({ id: c.id, title: c.title, rawName: c.rel_path }))
     } else if (props.loadComicFolderVolumes) {
       const names = await props.loadComicFolderVolumes(item.id)
-      comicVolumes.value = names.map((name) => ({ title: name }))
+      comicVolumes.value = names.map((name) => ({ title: name, rawName: name }))
     }
   } finally {
     loadingVolumes.value = false
@@ -1289,7 +1289,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="flex-1 min-w-0 text-left truncate text-ds-primary hover:text-ds-accent transition"
-                :title="`从第 ${idx + 1} 卷开始阅读：${vol.title}`"
+                :title="`从第 ${idx + 1} 卷开始阅读 · 原文件名：${vol.rawName ?? vol.title}`"
                 @click="onVolumeTitleClick(idx)"
               >
                 {{ vol.title }}

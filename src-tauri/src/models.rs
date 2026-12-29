@@ -166,6 +166,8 @@ pub struct ScanResult {
     pub added_tags: i64,
     #[serde(default)]
     pub volume_groups_found: i64,
+    #[serde(default)]
+    pub reordered_collections: i64,
     pub errors: Vec<String>,
 }
 

@@ -672,7 +672,7 @@ function videoEpisodeCountBadge(item: Item): string | null {
               @click="store.scanAll"
             >
               <RefreshCw class="w-3.5 h-3.5" :class="store.scanning ? 'animate-spin' : ''" />
-              <span class="hidden md:inline">{{ store.scanning ? '刷新中' : '刷新' }}</span>
+              <span class="hidden md:inline">{{ store.scanning ? (store.scanProgressText || '刷新中') : '刷新' }}</span>
             </button>
           </div>
         </header>
