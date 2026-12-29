@@ -2,8 +2,6 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   ChevronRight,
-  ChevronsDownUp,
-  ChevronsUpDown,
   GitMerge,
   GripVertical,
   Pencil,
@@ -34,7 +32,6 @@ const emit = defineEmits<{
   mergeTags: [sourceId: number, targetId: number, sourceRawLabel: string]
   deleteTag: [tagId: number, tagLabel: string]
   reorderTags: [namespace: TagNamespace, orderedTagIds: number[]]
-  collapse: []
 }>()
 
 const COLLAPSED_GROUPS_STORAGE_KEY = 'driveshelf_collapsed_tag_groups'
@@ -53,7 +50,7 @@ function loadCollapsedGroups(): Record<TagNamespace, boolean> {
   } catch {
     // ignore corrupted localStorage value
   }
-  return { circle: false, series: false, tag: false }
+  return { circle: true, series: true, tag: true }
 }
 
 function persistCollapsedGroups(next: Record<TagNamespace, boolean>) {
@@ -66,25 +63,10 @@ function persistCollapsedGroups(next: Record<TagNamespace, boolean>) {
 
 const collapsedGroups = ref<Record<TagNamespace, boolean>>(loadCollapsedGroups())
 
-const allGroupsCollapsed = computed(() =>
-  TAG_CATEGORIES.every((cat) => collapsedGroups.value[cat.key]),
-)
-
 function toggleGroup(ns: TagNamespace) {
   const next = {
     ...collapsedGroups.value,
     [ns]: !collapsedGroups.value[ns],
-  }
-  collapsedGroups.value = next
-  persistCollapsedGroups(next)
-}
-
-function toggleAllGroups() {
-  const nextVal = !allGroupsCollapsed.value
-  const next: Record<TagNamespace, boolean> = {
-    circle: nextVal,
-    series: nextVal,
-    tag: nextVal,
   }
   collapsedGroups.value = next
   persistCollapsedGroups(next)
@@ -139,8 +121,6 @@ const mergeModal = ref<{
 
 // Delete confirmation modal state
 const deleteModal = ref<Tag | null>(null)
-
-const totalTagCount = computed(() => props.allTags.length)
 
 const mergeCandidates = computed(() => {
   if (!mergeModal.value) return []
@@ -359,40 +339,20 @@ function confirmDelete() {
         <span class="text-[11px] font-semibold tracking-wide text-ds-secondary flex items-center gap-1.5 min-w-0">
           <TagIcon class="w-3.5 h-3.5 text-ds-muted shrink-0" />
           <span class="truncate">Tag 目录</span>
-          <span class="text-[10px] font-mono font-normal text-ds-muted">{{ totalTagCount }}</span>
         </span>
-        <div class="flex items-center gap-0.5 shrink-0">
-          <button
-            type="button"
-            class="p-1 rounded-md transition"
-            :class="
-              showCreator
-                ? 'bg-[var(--accent-soft)] text-ds-accent'
-                : 'text-ds-muted hover:text-ds-primary hover:bg-ds-hover'
-            "
-            title="新建 Tag"
-            @click="toggleCreator"
-          >
-            <Plus class="w-3.5 h-3.5 transition-transform duration-200" :class="showCreator ? 'rotate-45' : ''" />
-          </button>
-          <button
-            type="button"
-            class="p-1 rounded-md text-ds-muted hover:text-ds-primary hover:bg-ds-hover transition"
-            :title="allGroupsCollapsed ? '展开全部分类' : '收起全部分类'"
-            @click="toggleAllGroups"
-          >
-            <ChevronsUpDown v-if="allGroupsCollapsed" class="w-3.5 h-3.5" />
-            <ChevronsDownUp v-else class="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            class="p-1 rounded-md text-ds-muted hover:text-ds-primary hover:bg-ds-hover transition"
-            title="收起 Tag 面板"
-            @click="emit('collapse')"
-          >
-            <X class="w-3.5 h-3.5" />
-          </button>
-        </div>
+        <button
+          type="button"
+          class="p-1 rounded-md transition shrink-0"
+          :class="
+            showCreator
+              ? 'bg-[var(--accent-soft)] text-ds-accent'
+              : 'text-ds-muted hover:text-ds-primary hover:bg-ds-hover'
+          "
+          title="新建 Tag"
+          @click="toggleCreator"
+        >
+          <Plus class="w-3.5 h-3.5 transition-transform duration-200" :class="showCreator ? 'rotate-45' : ''" />
+        </button>
       </div>
 
       <!-- Animated Collapsible Tag Creator -->

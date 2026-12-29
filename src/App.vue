@@ -16,8 +16,6 @@ import {
   Layers,
   Minus,
   Moon,
-  PanelLeftClose,
-  PanelLeftOpen,
   Plus,
   RefreshCw,
   Search,
@@ -64,16 +62,7 @@ import {
   suggestCollectionTitle,
 } from './utils/reader'
 
-const TAG_PANEL_STORAGE_KEY = 'driveshelf_tag_panel_open'
 const LANDSCAPE_COLS_STORAGE_KEY = 'driveshelf_landscape_columns'
-
-function loadTagPanelOpen(): boolean {
-  try {
-    return localStorage.getItem(TAG_PANEL_STORAGE_KEY) === 'true'
-  } catch {
-    return false
-  }
-}
 
 function loadLandscapeColumns(): 4 | 5 {
   try {
@@ -84,7 +73,6 @@ function loadLandscapeColumns(): 4 | 5 {
 }
 
 const store = useLibraryStore()
-const showTagPanel = ref(loadTagPanelOpen())
 const landscapeColumns = ref<4 | 5>(loadLandscapeColumns())
 
 function setLandscapeColumns(cols: 4 | 5) {
@@ -105,19 +93,6 @@ const mergingCollection = ref(false)
 const brokenCoverIds = ref<Set<string>>(new Set())
 const coverSizes = ref<Record<string, CoverDimensions>>({})
 let searchTimer: ReturnType<typeof setTimeout> | null = null
-
-function setTagPanel(open: boolean) {
-  showTagPanel.value = open
-  try {
-    localStorage.setItem(TAG_PANEL_STORAGE_KEY, String(open))
-  } catch {
-    // ignore storage errors
-  }
-}
-
-function toggleTagPanel() {
-  setTagPanel(!showTagPanel.value)
-}
 
 watch(
   () => store.coverVersion,
@@ -537,12 +512,12 @@ function isGameCleared(item: Item): boolean {
         </button>
       </div>
 
-      <!-- Docked Smooth Tag Drawer Slot (Fills empty space below ASMR without shifting card grid) -->
+      <!-- Permanently Docked Tag Directory Slot (Fills empty space below ASMR) -->
       <div class="flex-1 min-h-0 relative overflow-hidden">
         <div
           class="ds-tag-drawer absolute inset-0 border-t border-ds-hairline bg-ds-sidebar flex flex-col"
-          :class="{ 'ds-tag-drawer-open': showTagPanel && store.activeNav !== 'settings' }"
-          :aria-hidden="!showTagPanel || store.activeNav === 'settings'"
+          :class="{ 'ds-tag-drawer-open': store.activeNav !== 'settings' }"
+          :aria-hidden="store.activeNav === 'settings'"
         >
           <TagSidebar
             :grouped-tags="store.groupedTags"
@@ -554,7 +529,6 @@ function isGameCleared(item: Item): boolean {
             @merge-tags="store.mergeTags"
             @delete-tag="store.deleteTag"
             @reorder-tags="store.reorderTags"
-            @collapse="setTagPanel(false)"
           />
         </div>
       </div>
@@ -597,35 +571,9 @@ function isGameCleared(item: Item): boolean {
 
       <template v-else>
         <!-- Top Toolbar (3-column grid keeps search centered & prevents narrow-window overflow) -->
-        <header class="h-14 px-4 border-b border-ds-hairline bg-ds-sidebar/40 grid grid-cols-[minmax(max-content,1fr)_minmax(140px,28rem)_minmax(max-content,1fr)] items-center gap-3 shrink-0 select-none">
-          <!-- Left: Tag Panel Expand/Collapse Toggle (aligned with Left TagSidebar) + Count -->
-          <div class="flex items-center gap-2.5 justify-self-start shrink-0">
-            <button
-              type="button"
-              class="inline-flex items-center justify-center gap-2 h-8 px-3 rounded-lg border text-xs font-medium whitespace-nowrap transition-all duration-150 active:scale-[0.97] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
-              :class="
-                showTagPanel
-                  ? 'bg-[var(--accent-soft)] text-ds-accent border-ds-accent/40 hover:border-ds-accent/60 shadow-sm shadow-black/10'
-                  : 'bg-ds-surface text-ds-secondary border-ds-hairline hover:text-ds-primary hover:bg-ds-hover hover:border-ds-subtle'
-              "
-              :title="showTagPanel ? '收起 Tag 栏' : '展开 Tag 栏'"
-              :aria-expanded="showTagPanel"
-              @click="toggleTagPanel"
-            >
-              <PanelLeftClose v-if="showTagPanel" class="w-3.5 h-3.5 shrink-0" />
-              <PanelLeftOpen v-else class="w-3.5 h-3.5 shrink-0" />
-              <span>{{ showTagPanel ? '收起 Tag' : '展开 Tag' }}</span>
-              <span
-                v-if="!showTagPanel && store.selectedTagFilters.length > 0"
-                class="w-1.5 h-1.5 rounded-full bg-ds-accent shrink-0"
-                title="当前有生效的 Tag 筛选"
-              />
-            </button>
-
-            <div class="text-xs text-ds-muted hidden xl:block shrink-0">
-              <span class="font-mono text-ds-primary font-medium">{{ store.items.length }}</span> 项
-            </div>
-          </div>
+        <header class="h-14 px-4 border-b border-ds-hairline bg-ds-sidebar/40 grid grid-cols-[minmax(0,1fr)_minmax(180px,28rem)_minmax(max-content,1fr)] items-center gap-3 shrink-0 select-none">
+          <!-- Left spacer keeps search bar centered -->
+          <div aria-hidden="true" />
 
           <!-- Center: Search (Title + Personal Review + Tag + RJ Code) -->
           <div class="w-full min-w-0">
