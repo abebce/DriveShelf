@@ -5,7 +5,7 @@ defineProps<{
 </script>
 
 <template>
-  <!-- Classic Double-Ring Distressed Green Postmark Stamp (130px, -29px offset, -35deg, medium wear) -->
+  <!-- Classic Double-Ring Distressed Deep-Green Postmark Stamp (130px, -29px offset, -35deg, medium wear) -->
   <div
     class="pointer-events-none select-none absolute z-[5]"
     :class="isDark ? 'mix-blend-normal' : 'mix-blend-multiply'"
@@ -15,11 +15,11 @@ defineProps<{
       width: '130px',
       height: '130px',
       transform: 'rotate(-35deg)',
-      opacity: 0.92,
+      opacity: 0.95,
       borderRadius: '999px',
       background: isDark
-        ? 'radial-gradient(circle, rgba(24,28,36,0.55) 0%, rgba(24,28,36,0.18) 65%, transparent 100%)'
-        : 'radial-gradient(circle, rgba(255,252,244,0.62) 0%, rgba(255,252,244,0.18) 68%, transparent 100%)',
+        ? 'radial-gradient(circle, rgba(20,24,32,0.58) 0%, rgba(20,24,32,0.20) 65%, transparent 100%)'
+        : 'radial-gradient(circle, rgba(255,252,244,0.65) 0%, rgba(255,252,244,0.20) 68%, transparent 100%)',
     }"
     aria-hidden="true"
   >
@@ -30,40 +30,40 @@ defineProps<{
           cy="60"
           r="52"
           fill="none"
-          :stroke="isDark ? '#4ade80' : '#1f7a4c'"
-          stroke-width="4.2"
+          :stroke="isDark ? '#22a858' : '#0f4d2e'"
+          stroke-width="4.4"
         />
         <circle
           cx="60"
           cy="60"
           r="45"
           fill="none"
-          :stroke="isDark ? '#4ade80' : '#1f7a4c'"
-          stroke-width="1.6"
+          :stroke="isDark ? '#22a858' : '#0f4d2e'"
+          stroke-width="1.7"
         />
         <line
           x1="15"
           y1="43"
           x2="105"
           y2="43"
-          :stroke="isDark ? '#4ade80' : '#1f7a4c'"
-          stroke-width="1.5"
-          opacity="0.8"
+          :stroke="isDark ? '#22a858' : '#0f4d2e'"
+          stroke-width="1.6"
+          opacity="0.85"
         />
         <line
           x1="15"
           y1="77"
           x2="105"
           y2="77"
-          :stroke="isDark ? '#4ade80' : '#1f7a4c'"
-          stroke-width="1.5"
-          opacity="0.8"
+          :stroke="isDark ? '#22a858' : '#0f4d2e'"
+          stroke-width="1.6"
+          opacity="0.85"
         />
         <text
           x="60"
           y="66"
           text-anchor="middle"
-          :fill="isDark ? '#4ade80' : '#1f7a4c'"
+          :fill="isDark ? '#22a858' : '#0f4d2e'"
           font-size="21"
           font-weight="900"
           letter-spacing="2.5"
@@ -74,11 +74,11 @@ defineProps<{
           x="60"
           y="34"
           text-anchor="middle"
-          :fill="isDark ? '#4ade80' : '#1f7a4c'"
+          :fill="isDark ? '#22a858' : '#0f4d2e'"
           font-size="8.5"
           font-weight="800"
           letter-spacing="1.6"
-          opacity="0.85"
+          opacity="0.9"
         >
           CLEARED
         </text>
@@ -86,11 +86,11 @@ defineProps<{
           x="60"
           y="92"
           text-anchor="middle"
-          :fill="isDark ? '#4ade80' : '#1f7a4c'"
+          :fill="isDark ? '#22a858' : '#0f4d2e'"
           font-size="8.5"
           font-weight="800"
           letter-spacing="1.4"
-          opacity="0.8"
+          opacity="0.85"
         >
           ★ ★ ★
         </text>

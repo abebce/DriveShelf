@@ -282,6 +282,28 @@ fn migrate_comic_collection_columns(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("迁移 volume_order_locked 列失败: {e}"))?;
     }
+    if !item_cols.contains("is_cleared") {
+        conn.execute(
+            "ALTER TABLE items ADD COLUMN is_cleared INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("迁移 is_cleared 列失败: {e}"))?;
+        // 平滑迁移之前误存为 tag 的「已通关 / 通关 / cleared」状态到独立列
+        let _ = conn.execute(
+            "UPDATE items SET is_cleared = 1
+             WHERE media_type = 'game' AND EXISTS (
+               SELECT 1 FROM item_tags it JOIN tags t ON t.id = it.tag_id
+               WHERE it.item_id = items.id AND LOWER(TRIM(t.name)) IN ('已通关', '通关', 'cleared')
+             )",
+            [],
+        );
+        let _ = conn.execute(
+            "DELETE FROM item_tags
+             WHERE item_id IN (SELECT id FROM items WHERE media_type = 'game')
+               AND tag_id IN (SELECT id FROM tags WHERE LOWER(TRIM(name)) IN ('已通关', '通关', 'cleared'))",
+            [],
+        );
+    }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_items_parent_id ON items(parent_id)",
         [],
@@ -1155,7 +1177,7 @@ pub fn query_items(
                 i.external_code, i.file_size, i.file_count, i.mtime, i.cover_rel, i.cover_crop_json,
                 i.launch_target, i.launch_args, i.release_date, i.rating, i.summary, i.meta_source,
                 i.meta_source_id, i.play_count, i.play_time_sec, i.last_opened_at, i.progress_json, i.created_at,
-                i.updated_at, i.missing, i.is_collection, i.parent_id, i.volume_count
+                i.updated_at, i.missing, i.is_collection, i.parent_id, i.volume_count, i.is_cleared
          FROM items i
          JOIN libraries l ON l.id = i.library_id
          {where_sql}
@@ -1207,6 +1229,7 @@ pub fn query_items(
                 is_collection: r.get::<_, i64>(32)? != 0,
                 parent_id: r.get(33)?,
                 volume_count: r.get(34)?,
+                is_cleared: r.get::<_, i64>(35)? != 0,
                 tags: Vec::new(),
             })
         })
@@ -1267,7 +1290,7 @@ pub fn get_item(conn: &Connection, paths: &AppPaths, item_id: &str) -> Result<It
                     i.external_code, i.file_size, i.file_count, i.mtime, i.cover_rel, i.cover_crop_json,
                     i.launch_target, i.launch_args, i.release_date, i.rating, i.summary, i.meta_source,
                     i.meta_source_id, i.play_count, i.play_time_sec, i.last_opened_at, i.progress_json, i.created_at,
-                    i.updated_at, i.missing, i.is_collection, i.parent_id, i.volume_count
+                    i.updated_at, i.missing, i.is_collection, i.parent_id, i.volume_count, i.is_cleared
              FROM items i
              JOIN libraries l ON l.id = i.library_id
              WHERE i.id = ?1",
@@ -1314,6 +1337,7 @@ pub fn get_item(conn: &Connection, paths: &AppPaths, item_id: &str) -> Result<It
                     is_collection: r.get::<_, i64>(32)? != 0,
                     parent_id: r.get(33)?,
                     volume_count: r.get(34)?,
+                    is_cleared: r.get::<_, i64>(35)? != 0,
                     tags: Vec::new(),
                 })
             },
@@ -1528,6 +1552,21 @@ pub fn set_item_rating(
     conn.execute(
         "UPDATE items SET rating = ?1, updated_at = ?2 WHERE id = ?3",
         params![v, now, item_id],
+    )
+    .map_err(|e| e.to_string())?;
+    get_item(conn, paths, item_id)
+}
+
+pub fn set_item_cleared(
+    conn: &Connection,
+    paths: &AppPaths,
+    item_id: &str,
+    cleared: bool,
+) -> Result<Item, String> {
+    let now = now_unix();
+    conn.execute(
+        "UPDATE items SET is_cleared = ?1, updated_at = ?2 WHERE id = ?3",
+        params![if cleared { 1 } else { 0 }, now, item_id],
     )
     .map_err(|e| e.to_string())?;
     get_item(conn, paths, item_id)

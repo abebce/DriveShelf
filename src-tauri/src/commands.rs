@@ -544,6 +544,21 @@ pub fn set_item_rating(
     Ok(item)
 }
 
+#[tauri::command]
+pub fn set_item_cleared(
+    state: State<'_, AppState>,
+    item_id: String,
+    cleared: bool,
+) -> Result<Item, String> {
+    let cfg = load_config_inner(&state.paths);
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let item = db::set_item_cleared(&conn, &state.paths, &item_id, cleared)?;
+    if cfg.write_sidecar {
+        sync_item_sidecar(&state.paths, &item);
+    }
+    Ok(item)
+}
+
 fn sync_item_sidecar(paths: &AppPaths, item: &Item) {
     if let Ok(abs) = resolve_item_abs(paths, item) {
         let is_file = abs.is_file();
@@ -559,6 +574,7 @@ fn sync_item_sidecar(paths: &AppPaths, item: &Item) {
             launch_target: item.launch_target.clone(),
             launch_args: item.launch_args.clone(),
             play_time_sec: item.play_time_sec,
+            is_cleared: item.is_cleared,
             tags: item
                 .tags
                 .iter()

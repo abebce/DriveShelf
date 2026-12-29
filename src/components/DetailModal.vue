@@ -80,6 +80,7 @@ const emit = defineEmits<{
   setCoverBytes: [itemId: string, bytes: Uint8Array]
   toggleTag: [itemId: string, rawTag: string]
   setRating: [itemId: string, rating: number | null]
+  setCleared: [itemId: string, cleared: boolean]
   notifyError: [message: string]
 }>()
 
@@ -279,19 +280,8 @@ function handleSplitCollection() {
 
 const formattedPlayTime = computed(() => formatPlayTime(props.item.play_time_sec))
 
-const clearedTagObj = computed(() =>
-  props.item.tags.find((t) => {
-    const n = t.name.trim().toLowerCase()
-    return n === '已通关' || n === '通关' || n === 'cleared'
-  }) ?? null,
-)
-
 function toggleClearedStamp() {
-  if (clearedTagObj.value) {
-    emit('toggleTag', props.item.id, formatTag(clearedTagObj.value))
-  } else {
-    emit('toggleTag', props.item.id, '已通关')
-  }
+  emit('setCleared', props.item.id, !props.item.is_cleared)
 }
 
 // Focused dropdown Tag input
@@ -1022,15 +1012,15 @@ onBeforeUnmount(() => {
                   type="button"
                   class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium transition"
                   :class="
-                    clearedTagObj
-                      ? 'border-emerald-700/40 bg-emerald-700/12 text-emerald-800 dark:border-emerald-400/40 dark:bg-emerald-500/15 dark:text-emerald-300'
-                      : 'border-ds-hairline bg-ds-inset/70 text-ds-secondary hover:border-emerald-600/40 hover:text-emerald-700 dark:hover:text-emerald-300'
+                    item.is_cleared
+                      ? 'border-emerald-800/45 bg-emerald-800/15 text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-600/20 dark:text-emerald-300'
+                      : 'border-ds-hairline bg-ds-inset/70 text-ds-secondary hover:border-emerald-700/45 hover:text-emerald-800 dark:hover:text-emerald-300'
                   "
-                  :title="clearedTagObj ? '点击取消「已通关」印章' : '点击给游戏卡片盖上「已通关」印章'"
+                  :title="item.is_cleared ? '点击取消「已通关」印章' : '点击给游戏卡片盖上「已通关」印章'"
                   @click="toggleClearedStamp"
                 >
-                  <Check v-if="clearedTagObj" class="w-3.5 h-3.5" />
-                  {{ clearedTagObj ? '已通关' : '标记已通关' }}
+                  <Check v-if="item.is_cleared" class="w-3.5 h-3.5" />
+                  {{ item.is_cleared ? '已通关' : '标记已通关' }}
                 </button>
               </template>
             </div>

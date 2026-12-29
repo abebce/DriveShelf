@@ -219,6 +219,7 @@ pub fn run() {
             commands::batch_update_item_tags,
             commands::toggle_item_tag,
             commands::set_item_rating,
+            commands::set_item_cleared,
             commands::update_item,
             commands::open_item_folder,
             commands::launch_item,

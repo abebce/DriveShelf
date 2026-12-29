@@ -1811,6 +1811,7 @@ pub fn scan_library_with_progress(
         let rating = sidecar.as_ref().and_then(|s| s.rating);
         let summary = sidecar.as_ref().and_then(|s| s.summary.clone());
         let play_time_sec = sidecar.as_ref().map(|s| s.play_time_sec.max(0)).unwrap_or(0);
+        let is_cleared = sidecar.as_ref().map(|s| s.is_cleared).unwrap_or(false);
         let extracted_cover = extract_cover_for_item(
             &abs,
             &lib.media_type,
@@ -1827,8 +1828,8 @@ pub fn scan_library_with_progress(
                 id, library_id, media_type, category, title, rel_path, is_archive, archive_group,
                 external_code, file_size, file_count, mtime, cover_rel, cover_crop_json,
                 launch_target, launch_args, release_date, rating, summary, play_time_sec, meta_source, created_at,
-                updated_at, missing, volume_count
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,'local',?21,?21,0,?22)",
+                updated_at, missing, volume_count, is_cleared
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,'local',?21,?21,0,?22,?23)",
             params![
                 id,
                 lib.id,
@@ -1851,7 +1852,8 @@ pub fn scan_library_with_progress(
                 summary,
                 play_time_sec,
                 now,
-                folder_vol_count
+                folder_vol_count,
+                if is_cleared { 1 } else { 0 }
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -1904,6 +1906,7 @@ pub fn scan_library_with_progress(
                     launch_target: launch_target.clone(),
                     launch_args,
                     play_time_sec,
+                    is_cleared,
                     tags: auto_tags,
                 };
                 if let Err(e) = write_sidecar(&abs, is_file, &meta) {
@@ -2228,6 +2231,7 @@ fn auto_cleanup_library_items(
                         launch_target: updated.launch_target.clone(),
                         launch_args: updated.launch_args.clone(),
                         play_time_sec: updated.play_time_sec,
+                        is_cleared: updated.is_cleared,
                         tags: updated
                             .tags
                             .iter()
@@ -2540,6 +2544,7 @@ mod tests {
             is_collection: false,
             parent_id: None,
             volume_count: 0,
+            is_cleared: false,
             tags: circle_tag
                 .map(|c| {
                     vec![crate::models::Tag {

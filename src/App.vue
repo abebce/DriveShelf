@@ -470,11 +470,7 @@ function videoEpisodeCountBadge(item: Item): string | null {
 }
 
 function isGameCleared(item: Item): boolean {
-  if (item.media_type !== 'game') return false
-  return item.tags.some((t) => {
-    const name = t.name.trim().toLowerCase()
-    return name === '已通关' || name === '通关' || name === 'cleared'
-  })
+  return item.media_type === 'game' && Boolean(item.is_cleared)
 }
 </script>
 
@@ -1371,6 +1367,7 @@ function isGameCleared(item: Item): boolean {
       @set-cover-bytes="store.setItemCoverFromBytes"
       @toggle-tag="store.toggleItemTag"
       @set-rating="store.setItemRating"
+      @set-cleared="store.setItemCleared"
       @notify-error="(msg) => store.showToast(msg, 'error')"
     />
 

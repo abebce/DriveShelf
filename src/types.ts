@@ -59,6 +59,7 @@ export interface Item {
   is_collection?: boolean
   parent_id?: string | null
   volume_count?: number
+  is_cleared?: boolean
   tags: Tag[]
 }
 

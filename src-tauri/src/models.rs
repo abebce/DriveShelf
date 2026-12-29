@@ -98,6 +98,8 @@ pub struct Item {
     pub parent_id: Option<String>,
     #[serde(default)]
     pub volume_count: i64,
+    #[serde(default)]
+    pub is_cleared: bool,
     pub tags: Vec<Tag>,
 }
 
@@ -213,6 +215,8 @@ pub struct SidecarMeta {
     pub launch_args: Option<String>,
     #[serde(default)]
     pub play_time_sec: i64,
+    #[serde(default)]
+    pub is_cleared: bool,
     pub tags: Vec<String>,
 }
 

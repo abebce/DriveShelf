@@ -927,6 +927,19 @@ export const useLibraryStore = defineStore('library', () => {
     }
   }
 
+  async function setItemCleared(itemId: string, cleared: boolean) {
+    const target = items.value.find((i) => i.id === itemId)
+    if (target) target.is_cleared = cleared
+    try {
+      const updated = await invoke<Item>('set_item_cleared', { itemId, cleared })
+      const idx = items.value.findIndex((i) => i.id === itemId)
+      if (idx >= 0) items.value[idx] = updated
+    } catch (e) {
+      showToast(`通关状态保存失败: ${String(e)}`, 'error')
+      await refreshAll()
+    }
+  }
+
   async function saveItemProgress(
     itemId: string,
     progress: ComicProgress | AudioProgress | NovelProgress,
@@ -1161,6 +1174,7 @@ export const useLibraryStore = defineStore('library', () => {
     batchUpdateTags,
     toggleItemTag,
     setItemRating,
+    setItemCleared,
     saveItemProgress,
     regenerateCover,
     setItemCoverFromFile,
