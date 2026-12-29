@@ -1049,34 +1049,6 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <!-- Spacious Personal Review Area (Core Focus, Auto-Save) -->
-        <section class="space-y-2">
-          <div class="flex items-center justify-between">
-            <div class="flex items-center gap-1.5 text-xs font-semibold text-ds-secondary">
-              <MessageSquareText class="w-3.5 h-3.5 text-ds-muted" />
-              <span>我的评价</span>
-            </div>
-            <span class="text-[11px] text-ds-muted flex items-center gap-1">
-              <template v-if="reviewSaveState === 'saving'">保存中...</template>
-              <template v-else-if="reviewSaveState === 'dirty'">输入后自动保存</template>
-              <template v-else-if="reviewSaveState === 'saved'">
-                <Check class="w-3 h-3 text-emerald-500" />
-                已自动保存
-              </template>
-              <template v-else>失焦自动保存</template>
-            </span>
-          </div>
-
-          <textarea
-            v-model="summary"
-            rows="6"
-            placeholder="写下你的通关感想、剧情亮点、避雷提示或个人评分理由..."
-            class="w-full min-h-[160px] px-4 py-3.5 rounded-xl border border-ds-hairline bg-ds-inset text-sm leading-relaxed text-ds-primary placeholder-ds-muted/70 focus:outline-none focus:border-ds-accent focus:ring-1 focus:ring-[var(--accent-ring)] resize-y transition select-text"
-            @input="onReviewInput"
-            @blur="commitReview(item.id)"
-          />
-        </section>
-
         <!-- Multi-Volume Comic List & Exact Jump Reading -->
         <section
           v-if="isMultiVolumeComic"
@@ -1156,6 +1128,34 @@ onBeforeUnmount(() => {
           <div v-else-if="!loadingVolumes" class="px-4 py-4 text-xs text-ds-muted text-center">
             暂未读取到可用分卷压缩包
           </div>
+        </section>
+
+        <!-- Spacious Personal Review Area (Core Focus, Auto-Save) -->
+        <section class="space-y-2">
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-1.5 text-xs font-semibold text-ds-secondary">
+              <MessageSquareText class="w-3.5 h-3.5 text-ds-muted" />
+              <span>我的评价</span>
+            </div>
+            <span class="text-[11px] text-ds-muted flex items-center gap-1">
+              <template v-if="reviewSaveState === 'saving'">保存中...</template>
+              <template v-else-if="reviewSaveState === 'dirty'">输入后自动保存</template>
+              <template v-else-if="reviewSaveState === 'saved'">
+                <Check class="w-3 h-3 text-emerald-500" />
+                已自动保存
+              </template>
+              <template v-else>失焦自动保存</template>
+            </span>
+          </div>
+
+          <textarea
+            v-model="summary"
+            rows="6"
+            placeholder="写下你的通关感想、剧情亮点、避雷提示或个人评分理由..."
+            class="w-full min-h-[160px] px-4 py-3.5 rounded-xl border border-ds-hairline bg-ds-inset text-sm leading-relaxed text-ds-primary placeholder-ds-muted/70 focus:outline-none focus:border-ds-accent focus:ring-1 focus:ring-[var(--accent-ring)] resize-y transition select-text"
+            @input="onReviewInput"
+            @blur="commitReview(item.id)"
+          />
         </section>
 
         <!-- Collapsible Launch Settings (Games only, collapsed by default) -->
