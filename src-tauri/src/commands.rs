@@ -352,15 +352,23 @@ pub async fn scan_library(
 }
 
 #[tauri::command]
-pub async fn scan_all_libraries(app: tauri::AppHandle) -> Result<Vec<ScanResult>, String> {
+pub async fn scan_all_libraries(
+    app: tauri::AppHandle,
+    media_type: Option<String>,
+) -> Result<Vec<ScanResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let cfg = load_config_inner(&state.paths);
         let ffmpeg = media::resolve_ffmpeg(&cfg.ffmpeg_path, &state.paths.tools_dir);
         let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        let filter_mt = media_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all" && *s != "settings")
+            .map(|s| s.to_lowercase());
         let libs: Vec<_> = db::list_libraries(&conn)?
             .into_iter()
-            .filter(|l| l.enabled)
+            .filter(|l| l.enabled && filter_mt.as_deref().map_or(true, |mt| l.media_type == mt))
             .collect();
         let mut results = Vec::new();
         for lib in libs {

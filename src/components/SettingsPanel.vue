@@ -108,7 +108,7 @@ async function handleAddLib() {
             type="button"
             class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-ds-accent hover:bg-ds-accent-hover text-white text-xs font-semibold disabled:opacity-55 transition"
             :disabled="store.scanning"
-            @click="store.scanAll"
+            @click="store.scanAll()"
           >
             <RefreshCw class="w-3.5 h-3.5" :class="store.scanning ? 'animate-spin' : ''" />
             立即刷新

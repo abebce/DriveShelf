@@ -663,13 +663,13 @@ function videoEpisodeCountBadge(item: Item): string | null {
               </button>
             </div>
 
-            <!-- Refresh (Scan + Auto Title/Review/Author Cleanup) -->
+            <!-- Refresh Current Page (Scan + Auto Title/Review/Author Cleanup) -->
             <button
               type="button"
               class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-ds-accent hover:bg-ds-accent-hover text-white text-xs font-medium disabled:opacity-55 transition"
               :disabled="store.scanning"
-              title="扫描新增资源，并自动整理标题、评价与作者标签（绝不改硬盘文件）"
-              @click="store.scanAll"
+              title="仅刷新当前页面对应资源库，并自动整理标题、评价与作者标签（绝不改硬盘文件）"
+              @click="store.scanAll(store.activeNav)"
             >
               <RefreshCw class="w-3.5 h-3.5" :class="store.scanning ? 'animate-spin' : ''" />
               <span class="hidden md:inline">{{ store.scanning ? (store.scanProgressText || '刷新中') : '刷新' }}</span>

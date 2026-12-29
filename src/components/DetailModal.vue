@@ -1263,7 +1263,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div v-if="comicVolumes.length > 0" class="divide-y divide-ds-hairline max-h-60 overflow-y-auto">
+          <div v-if="comicVolumes.length > 0" class="divide-y divide-ds-hairline">
             <div
               v-for="(vol, idx) in comicVolumes"
               :key="vol.id ?? vol.title"

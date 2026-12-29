@@ -31,7 +31,7 @@ import type {
   VideoManifest,
   VideoProgress,
 } from '../types'
-import { displayTagFilter, formatTag, normalizeNamespace } from '../utils/format'
+import { displayTagFilter, formatTag, MEDIA_LABELS, normalizeNamespace } from '../utils/format'
 import {
   parseAudioProgress,
   parseComicProgress,
@@ -275,16 +275,27 @@ export const useLibraryStore = defineStore('library', () => {
     }
   }
 
-  async function scanAll() {
-    if (libraries.value.length === 0) {
-      showToast('请先在「设置」中添加至少一个资源库目录', 'info')
+  async function scanAll(targetMediaType?: MediaType) {
+    const scopeLibs = targetMediaType
+      ? libraries.value.filter((l) => l.media_type === targetMediaType)
+      : libraries.value
+    if (scopeLibs.length === 0) {
+      showToast(
+        targetMediaType
+          ? `尚未添加「${MEDIA_LABELS[targetMediaType]}」资源库目录`
+          : '请先在「设置」中添加至少一个资源库目录',
+        'info',
+      )
       activeNav.value = 'settings'
       return
     }
+    const labelPrefix = targetMediaType ? `${MEDIA_LABELS[targetMediaType]}刷新` : '刷新'
     scanning.value = true
     scanProgressText.value = '准备中...'
     try {
-      const results = await invoke<ScanResult[]>('scan_all_libraries')
+      const results = await invoke<ScanResult[]>('scan_all_libraries', {
+        mediaType: targetMediaType ?? null,
+      })
       const added = results.reduce((s, r) => s + r.added, 0)
       const recovered = results.reduce((s, r) => s + r.recovered, 0)
       const updated = results.reduce((s, r) => s + r.updated, 0)
@@ -304,9 +315,9 @@ export const useLibraryStore = defineStore('library', () => {
         parts.push(`发现 ${groupsFound} 组可合并分卷`)
       }
       if (errs.length > 0) {
-        showToast(`刷新完成（${parts.join('，')}），有 ${errs.length} 条警告`, 'error')
+        showToast(`${labelPrefix}完成（${parts.join('，')}），有 ${errs.length} 条警告`, 'error')
       } else {
-        showToast(`刷新完成：${parts.join('，')}`, 'success')
+        showToast(`${labelPrefix}完成：${parts.join('，')}`, 'success')
       }
       if (added > 0 || updated > 0 || reordered > 0) {
         coverVersion.value += 1
@@ -1050,9 +1061,9 @@ export const useLibraryStore = defineStore('library', () => {
       selectedTagFilters.value.splice(idx, 1)
     } else {
       const { namespace } = displayTagFilter(tagStr)
-      if (namespace === 'circle') {
+      if (namespace === 'circle' || namespace === 'series') {
         selectedTagFilters.value = selectedTagFilters.value.filter(
-          (raw) => displayTagFilter(raw).namespace !== 'circle',
+          (raw) => displayTagFilter(raw).namespace !== namespace,
         )
       }
       selectedTagFilters.value.push(tagStr)
