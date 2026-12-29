@@ -268,6 +268,13 @@ fn migrate_comic_collection_columns(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("迁移 volume_count 列失败: {e}"))?;
     }
+    if !item_cols.contains("volume_order_json") {
+        conn.execute(
+            "ALTER TABLE items ADD COLUMN volume_order_json TEXT",
+            [],
+        )
+        .map_err(|e| format!("迁移 volume_order_json 列失败: {e}"))?;
+    }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_items_parent_id ON items(parent_id)",
         [],
@@ -1555,6 +1562,38 @@ pub fn get_item_scan_state(
     )
     .optional()
     .map_err(|e| e.to_string())
+}
+
+/// 读取普通文件夹型多卷漫画保存的自定义卷顺序（卷名列表）。
+pub fn get_item_volume_order(conn: &Connection, item_id: &str) -> Result<Vec<String>, String> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT volume_order_json FROM items WHERE id = ?1",
+            params![item_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map(|opt| opt.flatten())
+        .map_err(|e| e.to_string())?;
+    Ok(raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default())
+}
+
+/// 持久化普通文件夹型多卷漫画的自定义卷顺序（卷名列表）。
+pub fn set_item_volume_order(
+    conn: &Connection,
+    item_id: &str,
+    ordered_names: &[String],
+) -> Result<(), String> {
+    let json = serde_json::to_string(ordered_names).map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE items SET volume_order_json = ?1 WHERE id = ?2",
+        params![json, item_id],
+    )
+    .map_err(|e| format!("保存文件夹分卷顺序失败: {e}"))?;
+    Ok(())
 }
 
 /// 更新普通漫画文件夹的内置压缩包卷数（0/1 表示单卷或纯散图文件夹）。

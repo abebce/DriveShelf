@@ -67,6 +67,7 @@ const emit = defineEmits<{
   open: [item: Item]
   openComicVolume: [item: Item, volumeIndex: number]
   reorderComicVolumes: [collectionId: string, childIds: string[]]
+  reorderComicFolderVolumes: [itemId: string, volumeNames: string[]]
   splitComicCollection: [collectionId: string]
   openEpisodes: [item: Item]
   openFolder: [itemId: string]
@@ -133,16 +134,23 @@ async function refreshComicVolumes(item: Item) {
 }
 
 function moveComicVolume(idx: number, delta: -1 | 1) {
-  if (!props.item.is_collection) return
   const target = idx + delta
   if (target < 0 || target >= comicVolumes.value.length) return
   const next = [...comicVolumes.value]
   const [moved] = next.splice(idx, 1)
   next.splice(target, 0, moved)
   comicVolumes.value = next
-  const ids = next.map((v) => v.id).filter((id): id is string => Boolean(id))
-  if (ids.length === next.length) {
-    emit('reorderComicVolumes', props.item.id, ids)
+  if (props.item.is_collection) {
+    const ids = next.map((v) => v.id).filter((id): id is string => Boolean(id))
+    if (ids.length === next.length) {
+      emit('reorderComicVolumes', props.item.id, ids)
+    }
+  } else {
+    emit(
+      'reorderComicFolderVolumes',
+      props.item.id,
+      next.map((v) => v.title),
+    )
   }
 }
 
@@ -1094,7 +1102,7 @@ onBeforeUnmount(() => {
                 {{ vol.title }}
               </button>
 
-              <div v-if="item.is_collection" class="flex items-center gap-0.5 shrink-0">
+              <div v-if="comicVolumes.length > 1" class="flex items-center gap-0.5 shrink-0">
                 <button
                   type="button"
                   class="p-1 rounded hover:bg-ds-surface text-ds-muted hover:text-ds-primary disabled:opacity-25"
@@ -1102,7 +1110,7 @@ onBeforeUnmount(() => {
                   title="上移"
                   @click="moveComicVolume(idx, -1)"
                 >
-                  <ArrowUp class="w-3 h-3" />
+                  <ArrowUp class="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
@@ -1111,7 +1119,7 @@ onBeforeUnmount(() => {
                   title="下移"
                   @click="moveComicVolume(idx, 1)"
                 >
-                  <ArrowDown class="w-3 h-3" />
+                  <ArrowDown class="w-3.5 h-3.5" />
                 </button>
               </div>
 

@@ -446,6 +446,17 @@ export const useLibraryStore = defineStore('library', () => {
     }
   }
 
+  async function reorderComicFolderVolumes(itemId: string, volumeNames: string[]) {
+    try {
+      await invoke('reorder_comic_folder_volumes', { itemId, volumeNames })
+      showToast('已更新分卷顺序', 'success')
+      return true
+    } catch (e) {
+      showToast(String(e), 'error')
+      return false
+    }
+  }
+
   async function openAudio(item: Item) {
     try {
       const manifest = await invoke<AudioManifest>('get_audio_tracks', { itemId: item.id })
@@ -877,6 +888,7 @@ export const useLibraryStore = defineStore('library', () => {
     getComicVolumes,
     listComicFolderVolumes,
     reorderCollectionVolumes,
+    reorderComicFolderVolumes,
     openAudio,
     openNovel,
     openVideoEpisodes,

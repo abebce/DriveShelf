@@ -1312,6 +1312,7 @@ function videoEpisodeCountBadge(item: Item): string | null {
       @open="store.openItem"
       @open-comic-volume="(it, volIdx) => store.openComic(it, volIdx)"
       @reorder-comic-volumes="store.reorderCollectionVolumes"
+      @reorder-comic-folder-volumes="store.reorderComicFolderVolumes"
       @split-comic-collection="store.splitComicCollection"
       @open-episodes="store.openVideoEpisodes"
       @open-folder="store.openFolder"

@@ -44,14 +44,17 @@ fn serve_comic_page(state: &AppState, path: &str) -> Response<Vec<u8>> {
                                     .map(|abs| (ch.title, abs))
                             })
                             .collect();
-                        Some((i, Some(pairs)))
+                        Some((i, Some(pairs), Vec::new()))
                     }
-                    Some(i) => Some((i, None)),
+                    Some(i) => {
+                        let order = db::get_item_volume_order(&conn, &i.id).unwrap_or_default();
+                        Some((i, None, order))
+                    }
                     None => None,
                 },
                 None => None,
             };
-            let Some((item, pairs_opt)) = loaded else {
+            let Some((item, pairs_opt, folder_order)) = loaded else {
                 return text_resp(StatusCode::NOT_FOUND, "item not found");
             };
             if let Some(pairs) = pairs_opt {
@@ -62,7 +65,13 @@ fn serve_comic_page(state: &AppState, path: &str) -> Response<Vec<u8>> {
                     &mut cache,
                 );
             } else if let Ok(abs) = commands::resolve_item_abs(&state.paths, &item) {
-                let _ = media::load_comic_manifest(&item.id, &item.title, &abs, &mut cache);
+                let _ = media::load_comic_manifest_with_order(
+                    &item.id,
+                    &item.title,
+                    &abs,
+                    &folder_order,
+                    &mut cache,
+                );
             }
         }
         cache.entries.get(item_id).cloned()
@@ -219,6 +228,7 @@ pub fn run() {
             commands::split_comic_collection,
             commands::get_comic_volumes,
             commands::list_comic_folder_volumes,
+            commands::reorder_comic_folder_volumes,
             commands::reorder_collection_volumes,
             commands::get_audio_tracks,
             commands::open_novel,

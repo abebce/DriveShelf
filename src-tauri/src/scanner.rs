@@ -647,6 +647,30 @@ pub fn extract_zip_first_image(zip_path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+fn consume_optional_frac(iter: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<u128> {
+    let mut lookahead = iter.clone();
+    if lookahead.next() != Some('.') {
+        return None;
+    }
+    let Some(&first) = lookahead.peek() else {
+        return None;
+    };
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    iter.next(); // '.'
+    let mut sf = String::new();
+    while let Some(&c) = iter.peek() {
+        if c.is_ascii_digit() {
+            sf.push(c);
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    Some(sf.parse().unwrap_or(0))
+}
+
 pub fn nat_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let mut ia = a.chars().peekable();
     let mut ib = b.chars().peekable();
@@ -678,6 +702,11 @@ pub fn nat_cmp(a: &str, b: &str) -> std::cmp::Ordering {
                 let nb: u128 = sb.parse().unwrap_or(0);
                 if na != nb {
                     return na.cmp(&nb);
+                }
+                let fa = consume_optional_frac(&mut ia);
+                let fb = consume_optional_frac(&mut ib);
+                if fa != fb {
+                    return fa.cmp(&fb);
                 }
             }
             (Some(ca), Some(cb)) => {
@@ -1373,6 +1402,32 @@ mod tests {
         let mut arr = vec!["10.jpg", "2.jpg", "1.jpg"];
         arr.sort_by(|a, b| nat_cmp(a, b));
         assert_eq!(arr, vec!["1.jpg", "2.jpg", "10.jpg"]);
+
+        let mut vols = vec![
+            "性行為実習っ! 2.8.cbz",
+            "性行為実習っ! 3.cbz",
+            "性行為実習っ! 2.cbz",
+            "性行為実習っ! 2.10.cbz",
+            "性行為実習っ! 1.cbz",
+        ];
+        vols.sort_by(|a, b| nat_cmp(a, b));
+        assert_eq!(
+            vols,
+            vec![
+                "性行為実習っ! 1.cbz",
+                "性行為実習っ! 2.cbz",
+                "性行為実習っ! 2.8.cbz",
+                "性行為実習っ! 2.10.cbz",
+                "性行為実習っ! 3.cbz",
+            ]
+        );
+
+        let mut bracketed = vec!["Work 2.8 [汉化].zip", "Work 2 [汉化].zip", "Work 3 [汉化].zip"];
+        bracketed.sort_by(|a, b| nat_cmp(a, b));
+        assert_eq!(
+            bracketed,
+            vec!["Work 2 [汉化].zip", "Work 2.8 [汉化].zip", "Work 3 [汉化].zip"]
+        );
     }
 
     #[test]

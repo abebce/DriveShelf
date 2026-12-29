@@ -701,7 +701,7 @@ pub fn launch_item(
 
 #[tauri::command]
 pub fn get_comic_pages(state: State<'_, AppState>, item_id: String) -> Result<ComicManifest, String> {
-    let (item, volume_pairs) = {
+    let (item, volume_pairs, folder_order) = {
         let conn = state.conn.lock().map_err(|e| e.to_string())?;
         let item = db::get_item(&conn, &state.paths, &item_id)?;
         db::record_open(&conn, &item_id)?;
@@ -717,14 +717,19 @@ pub fn get_comic_pages(state: State<'_, AppState>, item_id: String) -> Result<Co
         } else {
             None
         };
-        (item, pairs)
+        let order = if item.is_collection {
+            Vec::new()
+        } else {
+            db::get_item_volume_order(&conn, &item.id).unwrap_or_default()
+        };
+        (item, pairs, order)
     };
     let mut cache = state.comic_cache.lock().map_err(|e| e.to_string())?;
     if let Some(pairs) = volume_pairs {
         return media::load_comic_collection_manifest(&item.id, &item.title, &pairs, &mut cache);
     }
     let abs = resolve_item_abs(&state.paths, &item)?;
-    media::load_comic_manifest(&item.id, &item.title, &abs, &mut cache)
+    media::load_comic_manifest_with_order(&item.id, &item.title, &abs, &folder_order, &mut cache)
 }
 
 #[tauri::command]
@@ -773,13 +778,15 @@ pub fn list_comic_folder_volumes(
     state: State<'_, AppState>,
     item_id: String,
 ) -> Result<Vec<String>, String> {
-    let item = {
+    let (item, custom_order) = {
         let conn = state.conn.lock().map_err(|e| e.to_string())?;
-        db::get_item(&conn, &state.paths, &item_id)?
+        let item = db::get_item(&conn, &state.paths, &item_id)?;
+        let order = db::get_item_volume_order(&conn, &item_id).unwrap_or_default();
+        (item, order)
     };
     let abs = resolve_item_abs(&state.paths, &item)?;
     let archives = scanner::find_folder_comic_archives(&abs);
-    Ok(archives
+    let mut names: Vec<String> = archives
         .into_iter()
         .map(|p| {
             p.file_stem()
@@ -787,7 +794,23 @@ pub fn list_comic_folder_volumes(
                 .unwrap_or("Volume")
                 .to_string()
         })
-        .collect())
+        .collect();
+    media::apply_custom_volume_order(&mut names, &custom_order, |s| s.as_str());
+    Ok(names)
+}
+
+#[tauri::command]
+pub fn reorder_comic_folder_volumes(
+    state: State<'_, AppState>,
+    item_id: String,
+    volume_names: Vec<String>,
+) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    db::set_item_volume_order(&conn, &item_id, &volume_names)?;
+    if let Ok(mut cache) = state.comic_cache.lock() {
+        cache.entries.remove(&item_id);
+    }
+    Ok(())
 }
 
 #[tauri::command]

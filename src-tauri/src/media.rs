@@ -154,11 +154,44 @@ fn read_zip_entry_bytes(archive_path: &Path, entry_name: &str) -> Result<(Vec<u8
     Ok((buf, mime_for_path(entry_name)))
 }
 
+/// 按用户自定义卷名顺序重排列表；未出现在自定义列表中的新分卷保留在末尾自然顺序。
+pub fn apply_custom_volume_order<T>(items: &mut [T], order: &[String], name_of: impl Fn(&T) -> &str) {
+    if order.is_empty() {
+        return;
+    }
+    let pos_map: HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), i))
+        .collect();
+    items.sort_by(|a, b| {
+        let na = name_of(a);
+        let nb = name_of(b);
+        match (pos_map.get(na), pos_map.get(nb)) {
+            (Some(ia), Some(ib)) => ia.cmp(ib),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => nat_cmp(na, nb),
+        }
+    });
+}
+
 /// 生成单页或多卷漫画清单元数据并写入内存缓存（支持文件夹散图、单包 .zip/.cbz、以及文件夹内多卷 .zip/.cbz）。
 pub fn load_comic_manifest(
     item_id: &str,
     title: &str,
     abs_path: &Path,
+    cache: &mut ComicCache,
+) -> Result<ComicManifest, String> {
+    load_comic_manifest_with_order(item_id, title, abs_path, &[], cache)
+}
+
+/// 同 `load_comic_manifest`，并支持对文件夹型多卷漫画应用用户自定义分卷顺序。
+pub fn load_comic_manifest_with_order(
+    item_id: &str,
+    title: &str,
+    abs_path: &Path,
+    custom_order: &[String],
     cache: &mut ComicCache,
 ) -> Result<ComicManifest, String> {
     if !abs_path.exists() {
@@ -204,10 +237,10 @@ pub fn load_comic_manifest(
         });
     }
 
-    // 文件夹漫画：如果包含 .zip/.cbz 分卷压缩包，按自然顺序拼成多卷连续阅读
+    // 文件夹漫画：如果包含 .zip/.cbz 分卷压缩包，按自然顺序（或自定义顺序）拼成多卷连续阅读
     let archives = crate::scanner::find_folder_comic_archives(abs_path);
     if !archives.is_empty() {
-        let pairs: Vec<(String, PathBuf)> = archives
+        let mut pairs: Vec<(String, PathBuf)> = archives
             .into_iter()
             .map(|p| {
                 let vol_name = p
@@ -218,6 +251,7 @@ pub fn load_comic_manifest(
                 (vol_name, p)
             })
             .collect();
+        apply_custom_volume_order(&mut pairs, custom_order, |(name, _)| name.as_str());
         return load_comic_collection_manifest(item_id, title, &pairs, cache);
     }
 
