@@ -279,6 +279,21 @@ function handleSplitCollection() {
 
 const formattedPlayTime = computed(() => formatPlayTime(props.item.play_time_sec))
 
+const clearedTagObj = computed(() =>
+  props.item.tags.find((t) => {
+    const n = t.name.trim().toLowerCase()
+    return n === '已通关' || n === '通关' || n === 'cleared'
+  }) ?? null,
+)
+
+function toggleClearedStamp() {
+  if (clearedTagObj.value) {
+    emit('toggleTag', props.item.id, formatTag(clearedTagObj.value))
+  } else {
+    emit('toggleTag', props.item.id, '已通关')
+  }
+}
+
 // Focused dropdown Tag input
 const tagInput = ref('')
 const tagDropdownOpen = ref(false)
@@ -1003,6 +1018,20 @@ onBeforeUnmount(() => {
                   <span v-if="formattedPlayTime">已游玩 <strong class="font-mono text-ds-primary">{{ formattedPlayTime }}</strong></span>
                   <span v-else class="text-ds-muted">未记录游玩时长</span>
                 </span>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium transition"
+                  :class="
+                    clearedTagObj
+                      ? 'border-emerald-700/40 bg-emerald-700/12 text-emerald-800 dark:border-emerald-400/40 dark:bg-emerald-500/15 dark:text-emerald-300'
+                      : 'border-ds-hairline bg-ds-inset/70 text-ds-secondary hover:border-emerald-600/40 hover:text-emerald-700 dark:hover:text-emerald-300'
+                  "
+                  :title="clearedTagObj ? '点击取消「已通关」印章' : '点击给游戏卡片盖上「已通关」印章'"
+                  @click="toggleClearedStamp"
+                >
+                  <Check v-if="clearedTagObj" class="w-3.5 h-3.5" />
+                  {{ clearedTagObj ? '已通关' : '标记已通关' }}
+                </button>
               </template>
             </div>
 

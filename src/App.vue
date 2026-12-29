@@ -28,6 +28,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import AudioPlayerBar from './components/AudioPlayerBar.vue'
+import ClearedStamp from './components/ClearedStamp.vue'
 import ComicReader from './components/ComicReader.vue'
 import ComicTabBar from './components/ComicTabBar.vue'
 import ComicVolumeGroupModal from './components/ComicVolumeGroupModal.vue'
@@ -467,10 +468,34 @@ function videoEpisodeCountBadge(item: Item): string | null {
   }
   return null
 }
+
+function isGameCleared(item: Item): boolean {
+  if (item.media_type !== 'game') return false
+  return item.tags.some((t) => {
+    const name = t.name.trim().toLowerCase()
+    return name === '已通关' || name === '通关' || name === 'cleared'
+  })
+}
 </script>
 
 <template>
   <div class="h-screen w-screen flex bg-ds-canvas text-ds-primary">
+    <!-- Shared SVG Distress Filter for Classic Cleared Stamp -->
+    <svg width="0" height="0" class="fixed pointer-events-none" aria-hidden="true">
+      <defs>
+        <filter id="ds-stamp-distress-med" x="-15%" y="-15%" width="130%" height="130%">
+          <feTurbulence type="fractalNoise" baseFrequency="0.55" numOctaves="4" seed="11" result="noise" />
+          <feColorMatrix
+            type="matrix"
+            values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 -2.1 1.48"
+            in="noise"
+            result="mask"
+          />
+          <feComposite in="SourceGraphic" in2="mask" operator="in" result="worn" />
+          <feDisplacementMap in="worn" in2="noise" scale="1.4" xChannelSelector="R" yChannelSelector="G" />
+        </filter>
+      </defs>
+    </svg>
     <!-- Left Navigation Sidebar (Tier 1: Deep Charcoal) -->
     <nav class="w-48 shrink-0 border-r border-ds-hairline bg-ds-sidebar flex flex-col select-none">
       <!-- Brand Header -->
@@ -1004,7 +1029,7 @@ function videoEpisodeCountBadge(item: Item): string | null {
                   :key="item.id"
                   role="button"
                   tabindex="0"
-                  class="group rounded-xl overflow-hidden border bg-ds-surface flex flex-col cursor-pointer transition-all duration-150 hover:-translate-y-0.5 hover:shadow-lg hover:shadow-black/20"
+                  class="group relative rounded-xl overflow-hidden border bg-ds-surface flex flex-col cursor-pointer transition-all duration-150 hover:-translate-y-0.5 hover:shadow-lg hover:shadow-black/20"
                   :class="
                     batchSelectedSet.has(item.id)
                       ? 'border-ds-accent ring-2 ring-[var(--accent-ring)]'
@@ -1164,6 +1189,9 @@ function videoEpisodeCountBadge(item: Item): string | null {
                       </span>
                     </div>
                   </div>
+
+                  <!-- Distressed Green Double-Ring Cleared Stamp (Clipped by Card Edge) -->
+                  <ClearedStamp v-if="isGameCleared(item)" :is-dark="isDark" />
                 </article>
               </div>
             </main>
