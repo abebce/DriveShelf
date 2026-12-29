@@ -571,6 +571,7 @@ function videoEpisodeCountBadge(item: Item): string | null {
             >
               <option v-if="store.activeNav === 'novel'" value="manual">自定义排序</option>
               <option value="updated_desc">最近更新</option>
+              <option value="created_desc">最近添加</option>
               <option value="rating_desc">评分优先</option>
               <option value="recent_open">最近打开</option>
               <option v-if="store.activeNav === 'game'" value="play_time_desc">游玩时长</option>

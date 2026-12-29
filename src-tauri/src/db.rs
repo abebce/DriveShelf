@@ -1070,6 +1070,7 @@ pub fn query_items(
         Some("title_desc") => "i.title COLLATE NOCASE DESC",
         Some("size_desc") => "i.file_size DESC",
         Some("recent_open") => "IFNULL(i.last_opened_at, 0) DESC, i.updated_at DESC",
+        Some("created_desc") => "i.created_at DESC, i.title COLLATE NOCASE ASC",
         Some("rating_desc") => "IFNULL(i.rating, -1) DESC, i.title COLLATE NOCASE ASC",
         Some("play_time_desc") => "i.play_time_sec DESC, i.title COLLATE NOCASE ASC",
         _ => "i.updated_at DESC, i.title COLLATE NOCASE ASC",
@@ -1479,6 +1480,19 @@ pub fn item_exists(conn: &Connection, item_id: &str) -> Result<bool, String> {
         )
         .map_err(|e| e.to_string())?;
     Ok(count > 0)
+}
+
+pub fn get_item_scan_state(
+    conn: &Connection,
+    item_id: &str,
+) -> Result<Option<(i64, String, i64, i64, i64, Option<String>)>, String> {
+    conn.query_row(
+        "SELECT library_id, rel_path, file_size, file_count, mtime, cover_rel FROM items WHERE id = ?1",
+        params![item_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

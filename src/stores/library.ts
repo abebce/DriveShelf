@@ -39,6 +39,7 @@ export type ReviewFilter = 'all' | 'has_review' | 'no_review'
 export type SortOption =
   | 'manual'
   | 'updated_desc'
+  | 'created_desc'
   | 'rating_desc'
   | 'recent_open'
   | 'play_time_desc'

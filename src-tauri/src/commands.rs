@@ -11,12 +11,184 @@ use crate::novel::{self, NovelCache};
 use crate::portable::AppPaths;
 use crate::scanner;
 use rusqlite::Connection;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, State};
+
+const PLAYTIME_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const PLAYTIME_LAUNCH_GRACE: Duration = Duration::from_secs(15);
+const PLAYTIME_FLUSH_INTERVAL_SEC: i64 = 60;
+
+static ACTIVE_PLAYTIME_TRACKERS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn tracker_registry() -> &'static Mutex<HashSet<String>> {
+    ACTIVE_PLAYTIME_TRACKERS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct TrackerGuard {
+    item_id: String,
+}
+
+impl Drop for TrackerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = tracker_registry().lock() {
+            set.remove(&self.item_id);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod process_watch {
+    use std::ffi::c_void;
+    use std::path::Path;
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn QueryFullProcessImageNameW(
+            h_process: *mut c_void,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub fn normalize_win_path(raw: &str) -> String {
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        let replaced = stripped.replace('/', "\\");
+        replaced.trim_end_matches('\\').to_ascii_lowercase()
+    }
+
+    pub fn path_is_inside_dir(image_path: &str, dir_prefix: &str) -> bool {
+        if dir_prefix.len() <= 2 {
+            // 保护：绝不匹配盘符根目录（例如 "e:"）
+            return false;
+        }
+        let img = normalize_win_path(image_path);
+        img.starts_with(dir_prefix) && img.as_bytes().get(dir_prefix.len()) == Some(&b'\\')
+    }
+
+    pub fn any_process_in_dir(game_dir: &Path) -> bool {
+        let dir_norm = normalize_win_path(&game_dir.to_string_lossy());
+        if dir_norm.len() <= 2 {
+            return false;
+        }
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap as isize == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            let mut found = false;
+            let mut buf = [0u16; 1024];
+
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let pid = entry.th32_process_id;
+                    if pid != 0 && pid != 4 {
+                        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                        if !proc_handle.is_null() {
+                            let mut size = buf.len() as u32;
+                            if QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut size) != 0 {
+                                let img = String::from_utf16_lossy(&buf[..size as usize]);
+                                if path_is_inside_dir(&img, &dir_norm) {
+                                    found = true;
+                                }
+                            }
+                            CloseHandle(proc_handle);
+                        }
+                    }
+                    if found || Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            found
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_path_matching_windows() {
+            let dir = normalize_win_path(r"\\?\E:\Games\SampleGame\");
+            assert!(path_is_inside_dir(r"E:\Games\SampleGame\Game.exe", &dir));
+            assert!(path_is_inside_dir(r"e:/games/samplegame/bin/sub.exe", &dir));
+            assert!(!path_is_inside_dir(r"E:\Games\SampleGame2\Game.exe", &dir));
+            assert!(!path_is_inside_dir(r"E:\Games\Other.exe", r"e:"));
+        }
+    }
+}
+
+fn flush_play_time(
+    app_handle: &tauri::AppHandle,
+    tracked_id: &str,
+    delta_sec: i64,
+    write_sidecar_now: bool,
+) {
+    if delta_sec <= 0 {
+        return;
+    }
+    let st = app_handle.state::<AppState>();
+    let updated_item = {
+        if let Ok(conn) = st.conn.lock() {
+            if let Ok(new_total) = db::add_play_time(&conn, tracked_id, delta_sec) {
+                let _ = app_handle.emit(
+                    "play-time-updated",
+                    serde_json::json!({
+                        "item_id": tracked_id,
+                        "play_time_sec": new_total,
+                    }),
+                );
+                if write_sidecar_now {
+                    db::get_item(&conn, &st.paths, tracked_id).ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(it) = updated_item {
+        sync_item_sidecar(&st.paths, &it);
+    }
+}
 
 pub struct AppState {
     pub paths: AppPaths,
@@ -403,43 +575,77 @@ pub fn launch_item(
                 };
                 cmd.current_dir(work_dir);
                 let mut child = cmd.spawn().map_err(|e| format!("启动游戏失败: {e}"))?;
-                let started = Instant::now();
-                let tracked_id = item_id.clone();
-                let write_sidecar = cfg.write_sidecar;
-                let app_handle = app.clone();
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                    let elapsed = started.elapsed().as_secs() as i64;
-                    if elapsed >= 1 {
-                        let st = app_handle.state::<AppState>();
-                        let updated_item = {
-                            if let Ok(conn) = st.conn.lock() {
-                                if let Ok(new_total) = db::add_play_time(&conn, &tracked_id, elapsed)
-                                {
-                                    let _ = app_handle.emit(
-                                        "play-time-updated",
-                                        serde_json::json!({
-                                            "item_id": tracked_id,
-                                            "play_time_sec": new_total,
-                                        }),
-                                    );
-                                    if write_sidecar {
-                                        db::get_item(&conn, &st.paths, &tracked_id).ok()
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
+                let should_track = tracker_registry()
+                    .lock()
+                    .map(|mut set| set.insert(item_id.clone()))
+                    .unwrap_or(false);
+                if should_track {
+                    let tracked_id = item_id.clone();
+                    let watch_dir = if abs.is_dir() && abs.parent().is_some() {
+                        Some(abs.clone())
+                    } else {
+                        None
+                    };
+                    let write_sidecar = cfg.write_sidecar;
+                    let app_handle = app.clone();
+                    std::thread::spawn(move || {
+                        let _guard = TrackerGuard {
+                            item_id: tracked_id.clone(),
                         };
-                        if let Some(it) = updated_item {
-                            sync_item_sidecar(&st.paths, &it);
+                        let started = Instant::now();
+                        let mut flushed_sec: i64 = 0;
+
+                        #[cfg(windows)]
+                        {
+                            let mut direct_running = true;
+                            loop {
+                                std::thread::sleep(PLAYTIME_POLL_INTERVAL);
+                                if direct_running {
+                                    direct_running = matches!(child.try_wait(), Ok(None));
+                                }
+                                let dir_running = watch_dir
+                                    .as_deref()
+                                    .map(process_watch::any_process_in_dir)
+                                    .unwrap_or(false);
+                                let total_sec = started.elapsed().as_secs() as i64;
+                                if !direct_running
+                                    && !dir_running
+                                    && started.elapsed() >= PLAYTIME_LAUNCH_GRACE
+                                {
+                                    break;
+                                }
+                                // 每 60 秒仅写一次数据库并刷新 UI，不写 .driveshelf.json 以避免频繁唤醒移动硬盘
+                                let pending = total_sec - flushed_sec;
+                                if pending >= PLAYTIME_FLUSH_INTERVAL_SEC {
+                                    flush_play_time(&app_handle, &tracked_id, pending, false);
+                                    flushed_sec += pending;
+                                }
+                            }
                         }
-                    }
-                });
+
+                        #[cfg(not(windows))]
+                        {
+                            let _ = child.wait();
+                            let _ = watch_dir;
+                        }
+
+                        let total_sec = started.elapsed().as_secs() as i64;
+                        let remaining = total_sec - flushed_sec;
+                        if remaining >= 1 {
+                            flush_play_time(&app_handle, &tracked_id, remaining, write_sidecar);
+                        } else if write_sidecar && flushed_sec >= 1 {
+                            let st = app_handle.state::<AppState>();
+                            let item_opt = st
+                                .conn
+                                .lock()
+                                .ok()
+                                .and_then(|conn| db::get_item(&conn, &st.paths, &tracked_id).ok());
+                            if let Some(it) = item_opt {
+                                sync_item_sidecar(&st.paths, &it);
+                            }
+                        }
+                    });
+                }
                 Ok(())
             } else {
                 Command::new("explorer")

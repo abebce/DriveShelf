@@ -355,15 +355,16 @@ fn calc_stats(path: &Path) -> (i64, i64, i64) {
                 .unwrap_or(0);
         }
     } else {
-        if let Ok(m) = path.metadata() {
-            latest_mtime = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-        }
-        // 避免遍历超大游戏目录耗时过久，只统计前 2 层作为快速增量指纹
+        let folder_mtime = path
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        // 避免遍历超大游戏目录耗时过久，只统计前 2 层作为快速增量指纹；
+        // 忽略 .driveshelf* 侧边文件，防止写标签/评分/时长后误导扫描认为文件夹内容已变更
+        let mut content_latest_mtime: i64 = 0;
         for entry in WalkDir::new(path).max_depth(2).into_iter().filter_map(|e| e.ok()) {
             if entry.file_type().is_file() {
                 if entry.file_name().to_string_lossy().starts_with(".driveshelf") {
@@ -372,9 +373,22 @@ fn calc_stats(path: &Path) -> (i64, i64, i64) {
                 count += 1;
                 if let Ok(m) = entry.metadata() {
                     size += m.len() as i64;
+                    if let Ok(mod_time) = m.modified() {
+                        if let Ok(secs) = mod_time.duration_since(std::time::UNIX_EPOCH) {
+                            let s = secs.as_secs() as i64;
+                            if s > content_latest_mtime {
+                                content_latest_mtime = s;
+                            }
+                        }
+                    }
                 }
             }
         }
+        latest_mtime = if count > 0 {
+            content_latest_mtime
+        } else {
+            folder_mtime
+        };
     }
     (size, count.max(1), latest_mtime)
 }
@@ -669,42 +683,95 @@ pub fn scan_library(
         };
 
         // 1. 先按侧边文件 UUID 找回（支持手动改名、移动、换盘符）
+        // 仅当位置/内容确实变化时才更新对应字段，未变化时绝不刷 updated_at，保证卡片排序稳定
         if let Some(sc) = &sidecar {
-            if db::item_exists(conn, &sc.id)? {
+            if let Some((old_lib_id, old_rel_path, old_size, old_count, _old_mtime, _old_cover)) =
+                db::get_item_scan_state(conn, &sc.id)?
+            {
                 let category = sc
                     .category
                     .clone()
                     .or_else(|| detect_video_category(lib, &abs));
-                conn.execute(
-                    "UPDATE items SET library_id=?1, rel_path=?2, category=COALESCE(category, ?3),
-                     file_size=?4, file_count=?5, mtime=?6, archive_group=?7, missing=0, updated_at=?8
-                     WHERE id=?9",
-                    params![
-                        lib.id,
-                        rel_path,
-                        category,
-                        file_size,
-                        file_count,
-                        mtime,
-                        archive_group,
-                        now,
-                        sc.id
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
+                let same_location = old_lib_id == lib.id && old_rel_path == rel_path;
+                let same_content = old_size == file_size && old_count == file_count;
                 seen_ids.insert(sc.id.clone());
-                if ensure_cover_if_missing(
-                    conn,
-                    paths,
-                    &sc.id,
-                    &abs,
-                    &lib.media_type,
-                    is_file,
-                    ffmpeg_path,
-                )? {
+
+                if same_location && same_content {
+                    conn.execute(
+                        "UPDATE items SET category=COALESCE(category, ?1), mtime=?2,
+                         archive_group=?3, missing=0 WHERE id=?4",
+                        params![category, mtime, archive_group, sc.id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if ensure_cover_if_missing(
+                        conn,
+                        paths,
+                        &sc.id,
+                        &abs,
+                        &lib.media_type,
+                        is_file,
+                        ffmpeg_path,
+                    )? {
+                        result.updated += 1;
+                    } else {
+                        result.unchanged += 1;
+                    }
+                } else if !same_location {
+                    // 改名或移动：找回记录，保留原 updated_at（除非文件内容本身也变了）
+                    if same_content {
+                        conn.execute(
+                            "UPDATE items SET library_id=?1, rel_path=?2, category=COALESCE(category, ?3),
+                             mtime=?4, archive_group=?5, missing=0 WHERE id=?6",
+                            params![lib.id, rel_path, category, mtime, archive_group, sc.id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    } else {
+                        conn.execute(
+                            "UPDATE items SET library_id=?1, rel_path=?2, category=COALESCE(category, ?3),
+                             file_size=?4, file_count=?5, mtime=?6, archive_group=?7, missing=0, updated_at=?8
+                             WHERE id=?9",
+                            params![
+                                lib.id,
+                                rel_path,
+                                category,
+                                file_size,
+                                file_count,
+                                mtime,
+                                archive_group,
+                                now,
+                                sc.id
+                            ],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    let _ = ensure_cover_if_missing(
+                        conn,
+                        paths,
+                        &sc.id,
+                        &abs,
+                        &lib.media_type,
+                        is_file,
+                        ffmpeg_path,
+                    )?;
+                    result.recovered += 1;
+                } else {
+                    conn.execute(
+                        "UPDATE items SET category=COALESCE(category, ?1), file_size=?2, file_count=?3,
+                         mtime=?4, archive_group=?5, missing=0, updated_at=?6 WHERE id=?7",
+                        params![category, file_size, file_count, mtime, archive_group, now, sc.id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let _ = ensure_cover_if_missing(
+                        conn,
+                        paths,
+                        &sc.id,
+                        &abs,
+                        &lib.media_type,
+                        is_file,
+                        ffmpeg_path,
+                    )?;
                     result.updated += 1;
                 }
-                result.recovered += 1;
                 continue;
             }
         }
@@ -714,12 +781,24 @@ pub fn scan_library(
             db::find_item_id_by_path(conn, lib.id, &rel_path)?
         {
             seen_ids.insert(existing_id.clone());
-            if old_mtime == mtime && old_size == file_size {
-                conn.execute(
-                    "UPDATE items SET missing=0 WHERE id=?1",
-                    params![existing_id],
-                )
-                .map_err(|e| e.to_string())?;
+            let old_count = db::get_item_scan_state(conn, &existing_id)?
+                .map(|(_, _, _, c, _, _)| c)
+                .unwrap_or(file_count);
+            if old_size == file_size && old_count == file_count {
+                // 资源实际大小与文件数未变：只安静同步 mtime 与 missing=0，绝不改 updated_at
+                if old_mtime != mtime {
+                    conn.execute(
+                        "UPDATE items SET mtime=?1, missing=0 WHERE id=?2",
+                        params![mtime, existing_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    conn.execute(
+                        "UPDATE items SET missing=0 WHERE id=?1",
+                        params![existing_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
                 if ensure_cover_if_missing(
                     conn,
                     paths,
@@ -1041,6 +1120,42 @@ mod tests {
         assert_eq!(items2[0].id, original_id);
         assert_eq!(items2[0].rel_path, "BookA_Renamed");
         assert_eq!(items2[0].tags.len(), 1);
+    }
+
+    #[test]
+    fn test_rescan_preserves_updated_at_and_ignores_sidecar_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_exe_dir(tmp.path()).unwrap();
+        let conn = db::open_db(&paths.db_path).unwrap();
+
+        let games_dir = tmp.path().join("Games");
+        let g1_dir = games_dir.join("GameA");
+        fs::create_dir_all(&g1_dir).unwrap();
+        fs::write(g1_dir.join("Game.exe"), b"binary").unwrap();
+
+        let rel_root = paths.to_drive_rel(&games_dir).unwrap();
+        let lib = db::add_library(&conn, "Games", "game", None, None, &rel_root, "auto").unwrap();
+        let r1 = scan_library(&conn, &paths, &lib, true, None).unwrap();
+        assert_eq!(r1.added, 1);
+
+        let items = db::query_items(&conn, &paths, &Default::default()).unwrap();
+        let id = items[0].id.clone();
+
+        // 人为将 updated_at 设为较早时间，并修改 .driveshelf.json 触发目录时间戳变化
+        conn.execute("UPDATE items SET updated_at = 1000 WHERE id = ?1", params![id])
+            .unwrap();
+        let sidecar_path = g1_dir.join(SIDECAR_FILENAME);
+        let mut content = fs::read_to_string(&sidecar_path).unwrap();
+        content.push(' ');
+        fs::write(&sidecar_path, content).unwrap();
+
+        let r2 = scan_library(&conn, &paths, &lib, true, None).unwrap();
+        assert_eq!(r2.unchanged, 1);
+        assert_eq!(r2.recovered, 0);
+        assert_eq!(r2.updated, 0);
+
+        let items2 = db::query_items(&conn, &paths, &Default::default()).unwrap();
+        assert_eq!(items2[0].updated_at, 1000);
     }
 
     fn dummy_game_item(title: &str, rel_path: &str, circle_tag: Option<&str>) -> Item {
