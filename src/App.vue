@@ -13,8 +13,6 @@ import {
   GripVertical,
   HardDrive,
   Headphones,
-  LayoutGrid,
-  List,
   Minus,
   Moon,
   PanelLeftClose,
@@ -64,6 +62,7 @@ import {
 } from './utils/reader'
 
 const TAG_PANEL_STORAGE_KEY = 'driveshelf_tag_panel_open'
+const LANDSCAPE_COLS_STORAGE_KEY = 'driveshelf_landscape_columns'
 
 function loadTagPanelOpen(): boolean {
   try {
@@ -73,8 +72,26 @@ function loadTagPanelOpen(): boolean {
   }
 }
 
+function loadLandscapeColumns(): 4 | 5 {
+  try {
+    return localStorage.getItem(LANDSCAPE_COLS_STORAGE_KEY) === '5' ? 5 : 4
+  } catch {
+    return 4
+  }
+}
+
 const store = useLibraryStore()
 const showTagPanel = ref(loadTagPanelOpen())
+const landscapeColumns = ref<4 | 5>(loadLandscapeColumns())
+
+function setLandscapeColumns(cols: 4 | 5) {
+  landscapeColumns.value = cols
+  try {
+    localStorage.setItem(LANDSCAPE_COLS_STORAGE_KEY, String(cols))
+  } catch {
+    // ignore storage errors
+  }
+}
 const isDark = ref(true)
 const batchTagNs = ref<TagNamespace>('tag')
 const batchTagInput = ref('')
@@ -167,6 +184,9 @@ const batchTagSuggestions = computed(() => {
 
 const gridLayoutClass = computed(() => {
   if (store.activeNav === 'settings') return 'ds-grid-portrait'
+  if (store.activeNav === 'game' || store.activeNav === 'audio') {
+    return landscapeColumns.value === 5 ? 'ds-grid-cols-5' : 'ds-grid-cols-4'
+  }
   return getCoverFrameSpec(store.activeNav).gridClass
 })
 
@@ -573,28 +593,29 @@ function videoEpisodeCountBadge(item: Item): string | null {
               <span class="hidden lg:inline">批量打标</span>
             </button>
 
-            <!-- View Mode Toggle (Hidden on Novel tab which is always compact list) -->
+            <!-- Card Density Toggle (Game & ASMR only: 4 or 5 per row) -->
             <div
-              v-if="store.activeNav !== 'novel'"
+              v-if="store.activeNav === 'game' || store.activeNav === 'audio'"
               class="flex rounded-lg border border-ds-subtle overflow-hidden bg-ds-surface"
+              title="调整每行卡片数量"
             >
               <button
                 type="button"
-                class="p-1.5 transition"
-                :class="store.viewMode === 'grid' ? 'bg-[var(--accent-soft)] text-ds-accent' : 'text-ds-muted hover:text-ds-primary hover:bg-ds-hover'"
-                title="封面网格"
-                @click="store.viewMode = 'grid'"
+                class="px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition"
+                :class="landscapeColumns === 4 ? 'bg-[var(--accent-soft)] text-ds-accent' : 'text-ds-muted hover:text-ds-primary hover:bg-ds-hover'"
+                title="一行 4 张（大卡片）"
+                @click="setLandscapeColumns(4)"
               >
-                <LayoutGrid class="w-3.5 h-3.5" />
+                4列
               </button>
               <button
                 type="button"
-                class="p-1.5 transition"
-                :class="store.viewMode === 'list' ? 'bg-[var(--accent-soft)] text-ds-accent' : 'text-ds-muted hover:text-ds-primary hover:bg-ds-hover'"
-                title="紧凑列表"
-                @click="store.viewMode = 'list'"
+                class="px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition"
+                :class="landscapeColumns === 5 ? 'bg-[var(--accent-soft)] text-ds-accent' : 'text-ds-muted hover:text-ds-primary hover:bg-ds-hover'"
+                title="一行 5 张（小卡片）"
+                @click="setLandscapeColumns(5)"
               >
-                <List class="w-3.5 h-3.5" />
+                5列
               </button>
             </div>
 
@@ -932,7 +953,7 @@ function videoEpisodeCountBadge(item: Item): string | null {
               </div>
 
               <!-- Grid Mode (Container-Adaptive + Aspect-Aware Covers + Zero Clutter) -->
-              <div v-else-if="store.viewMode === 'grid'" :class="gridLayoutClass">
+              <div v-else :class="gridLayoutClass">
                 <article
                   v-for="item in store.items"
                   :key="item.id"
@@ -1081,82 +1102,6 @@ function videoEpisodeCountBadge(item: Item): string | null {
                     </div>
                   </div>
                 </article>
-              </div>
-
-              <!-- List Mode (No File Size, No Open Count) -->
-              <div
-                v-else
-                class="rounded-xl border border-ds-hairline bg-ds-surface overflow-hidden"
-              >
-                <table class="w-full text-xs">
-                  <thead class="bg-ds-sidebar/60 text-ds-secondary text-left border-b border-ds-hairline select-none">
-                    <tr>
-                      <th v-if="store.batchMode" class="px-3 py-2.5 w-10" />
-                      <th class="px-4 py-2.5 font-medium">标题</th>
-                      <th v-if="store.activeNav === 'audio'" class="px-3 py-2.5 font-medium w-28">编号</th>
-                      <th v-if="store.activeNav === 'game'" class="px-3 py-2.5 font-medium w-28">游玩时长</th>
-                      <th class="px-3 py-2.5 font-medium w-36">评分</th>
-                      <th class="px-3 py-2.5 font-medium w-64">标签</th>
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-ds-hairline">
-                    <tr
-                      v-for="item in store.items"
-                      :key="item.id"
-                      class="cursor-pointer transition"
-                      :class="
-                        batchSelectedSet.has(item.id) || store.selectedItemId === item.id
-                          ? 'bg-[var(--accent-soft)]'
-                          : 'hover:bg-ds-hover/70'
-                      "
-                      @click="handleCardClick(item)"
-                      @dblclick="handleCardDblClick(item)"
-                    >
-                      <td v-if="store.batchMode" class="px-3 py-2.5">
-                        <input
-                          type="checkbox"
-                          :checked="batchSelectedSet.has(item.id)"
-                          class="rounded accent-[var(--accent)] pointer-events-none"
-                        />
-                      </td>
-                      <td class="px-4 py-2.5 font-medium text-ds-primary truncate max-w-md select-text">
-                        {{ item.title }}
-                      </td>
-                      <td
-                        v-if="store.activeNav === 'audio'"
-                        class="px-3 py-2.5 font-mono text-[11px] text-amber-500 dark:text-amber-300 select-text"
-                      >
-                        {{ item.external_code ?? '—' }}
-                      </td>
-                      <td
-                        v-if="store.activeNav === 'game'"
-                        class="px-3 py-2.5 font-mono text-[11px] text-ds-secondary whitespace-nowrap"
-                      >
-                        {{ formatPlayTime(item.play_time_sec) ?? '—' }}
-                      </td>
-                      <td class="px-3 py-2.5">
-                        <StarRating
-                          :model-value="item.rating"
-                          size="sm"
-                          @change="(val) => store.setItemRating(item.id, val)"
-                        />
-                      </td>
-                      <td class="px-3 py-2.5">
-                        <div class="flex flex-wrap gap-1">
-                          <span
-                            v-for="t in item.tags.slice(0, 4)"
-                            :key="t.id"
-                            class="inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded border"
-                            :class="tagPillClass(t.namespace)"
-                          >
-                            <span class="w-1 h-1 rounded-full" :class="tagDotClass(t.namespace)" />
-                            {{ t.name }}
-                          </span>
-                        </div>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
               </div>
             </main>
 

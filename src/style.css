@@ -73,6 +73,18 @@ body,
   gap: 1rem;
 }
 
+.ds-grid-cols-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+.ds-grid-cols-5 {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.875rem;
+}
+
 /* Crisp neutral scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
