@@ -44,6 +44,7 @@ import type { Item, ItemUpdate, MediaType, TagNamespace } from './types'
 import {
   displayTagFilter,
   formatPlayTime,
+  normalizeNamespace,
   reorderWithinList,
   tagDotClass,
   tagPillClass,
@@ -149,11 +150,19 @@ const navItems = [
 
 const batchSelectedSet = computed(() => new Set(store.batchSelectedIds))
 
+const batchTagNsLabel = computed(() => {
+  if (batchTagNs.value === 'circle') return '社团/作者'
+  if (batchTagNs.value === 'series') return '系列'
+  return '标签'
+})
+
 const batchTagSuggestions = computed(() => {
   const kw = batchTagInput.value.trim().toLowerCase()
-  return store.tags
-    .filter((t) => !kw || t.name.toLowerCase().includes(kw))
-    .slice(0, 14)
+  return store.tags.filter((t) => {
+    if (normalizeNamespace(t.namespace) !== batchTagNs.value) return false
+    if (!kw) return true
+    return t.name.toLowerCase().includes(kw)
+  })
 })
 
 const gridLayoutClass = computed(() => {
@@ -1184,26 +1193,46 @@ function videoEpisodeCountBadge(item: Item): string | null {
                 <div class="relative">
                   <input
                     v-model="batchTagInput"
-                    placeholder="输入或选择 Tag..."
+                    :placeholder="`输入或选择${batchTagNsLabel}...`"
                     class="w-44 px-2.5 py-1.5 rounded-lg border border-ds-subtle bg-ds-inset text-xs text-ds-primary placeholder-ds-muted focus:outline-none focus:border-ds-accent"
                     @focus="batchDropdownOpen = true"
+                    @click="batchDropdownOpen = true"
+                    @input="batchDropdownOpen = true"
                     @blur="closeBatchDropdownSoon"
                     @keydown.enter.prevent="handleBatchTag('add')"
+                    @keydown.esc="batchDropdownOpen = false"
                   />
                   <div
-                    v-if="batchDropdownOpen && batchTagSuggestions.length > 0"
-                    class="absolute bottom-full left-0 right-0 mb-1 max-h-44 overflow-y-auto rounded-lg border border-ds-subtle bg-ds-surface shadow-xl p-1 z-30"
+                    v-if="batchDropdownOpen"
+                    class="absolute bottom-full left-0 mb-1 min-w-[14rem] max-h-60 overflow-y-auto rounded-lg border border-ds-subtle bg-ds-surface shadow-xl p-1 z-30"
                   >
-                    <button
-                      v-for="cand in batchTagSuggestions"
-                      :key="cand.id"
-                      type="button"
-                      class="w-full px-2 py-1 rounded text-left text-xs flex items-center gap-1.5 text-ds-secondary hover:bg-ds-hover hover:text-ds-primary"
-                      @mousedown.prevent="pickBatchSuggestion(cand.namespace, cand.name)"
+                    <template v-if="batchTagSuggestions.length > 0">
+                      <button
+                        v-for="cand in batchTagSuggestions"
+                        :key="cand.id"
+                        type="button"
+                        class="w-full px-2 py-1.5 rounded text-left text-xs flex items-center justify-between gap-2 text-ds-secondary hover:bg-ds-hover hover:text-ds-primary"
+                        @mousedown.prevent="pickBatchSuggestion(cand.namespace, cand.name)"
+                      >
+                        <span class="flex items-center gap-1.5 min-w-0">
+                          <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="tagDotClass(cand.namespace)" />
+                          <span class="truncate">{{ cand.name }}</span>
+                        </span>
+                        <span v-if="cand.count > 0" class="text-[10px] font-mono text-ds-muted shrink-0">
+                          {{ cand.count }}
+                        </span>
+                      </button>
+                    </template>
+                    <div
+                      v-else
+                      class="px-2.5 py-2 text-[11px] text-ds-muted"
                     >
-                      <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="tagDotClass(cand.namespace)" />
-                      <span class="truncate">{{ cand.name }}</span>
-                    </button>
+                      {{
+                        batchTagInput.trim()
+                          ? `暂无匹配的${batchTagNsLabel}，可直接添加`
+                          : `当前暂无可选的${batchTagNsLabel}`
+                      }}
+                    </div>
                   </div>
                 </div>
 
