@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  ArrowLeftRight,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Columns2,
   List,
   Maximize2,
+  Minus,
+  Plus,
   ScrollText,
   Square,
   X,
@@ -49,11 +50,56 @@ function resolveInitialPage(): number {
   return Math.max(0, Math.min(p.page ?? 0, maxPage))
 }
 
+const ZOOM_STORAGE_KEY = 'driveshelf_comic_zoom'
+const BASE_WEBTOON_WIDTH = 768
+const MIN_ZOOM = 50
+const MAX_ZOOM = 200
+const ZOOM_STEP = 15
+
+function loadSavedZoom(): number {
+  try {
+    const raw = Number(localStorage.getItem(ZOOM_STORAGE_KEY))
+    if (Number.isFinite(raw) && raw >= MIN_ZOOM && raw <= MAX_ZOOM) {
+      return Math.round(raw)
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 100
+}
+
 const currentPage = ref(resolveInitialPage())
 const mode = ref<ComicReadMode>(props.initialProgress?.mode ?? 'single')
-const rtl = ref<boolean>(props.initialProgress?.rtl ?? true)
 const fitWidth = ref<boolean>(false)
+const webtoonZoom = ref<number>(loadSavedZoom())
 const webtoonContainer = ref<HTMLElement | null>(null)
+
+const webtoonContentStyle = computed(() => ({
+  width: `${Math.round((BASE_WEBTOON_WIDTH * webtoonZoom.value) / 100)}px`,
+  maxWidth: '96vw',
+}))
+
+function setWebtoonZoom(next: number) {
+  const clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(next)))
+  webtoonZoom.value = clamped
+  try {
+    localStorage.setItem(ZOOM_STORAGE_KEY, String(clamped))
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function zoomIn() {
+  setWebtoonZoom(webtoonZoom.value + ZOOM_STEP)
+}
+
+function zoomOut() {
+  setWebtoonZoom(webtoonZoom.value - ZOOM_STEP)
+}
+
+function resetZoom() {
+  setWebtoonZoom(100)
+}
 
 const currentVolumeIndex = computed(() =>
   findVolumeIndexForPage(volumes.value, currentPage.value),
@@ -76,7 +122,7 @@ const volumeStartMap = computed(() => {
 })
 
 const spreadIndices = computed(() =>
-  computeSpreadIndices(currentPage.value, totalPages.value, mode.value, rtl.value),
+  computeSpreadIndices(currentPage.value, totalPages.value, mode.value, false),
 )
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
@@ -87,7 +133,7 @@ function buildProgressPayload(): ComicProgress {
     page: currentPage.value,
     total: totalPages.value,
     mode: mode.value,
-    rtl: rtl.value,
+    rtl: false,
   }
   if (hasMultiVolumes.value && currentVolume.value) {
     payload.volume_index = currentVolume.value.index
@@ -119,7 +165,7 @@ function jumpToVolume(volIdx: number) {
   jumpToPage(vol.start_page)
 }
 
-watch([currentPage, mode, rtl], () => {
+watch([currentPage, mode], () => {
   scheduleSave()
   preloadAhead()
 })
@@ -144,13 +190,11 @@ function goPrev() {
 }
 
 function goLeftSide() {
-  if (rtl.value) goNext()
-  else goPrev()
+  goPrev()
 }
 
 function goRightSide() {
-  if (rtl.value) goPrev()
-  else goNext()
+  goNext()
 }
 
 function jumpToPage(pageIdx: number) {
@@ -184,6 +228,13 @@ function handleWheel(e: WheelEvent) {
   else if (e.deltaY < 0) goPrev()
 }
 
+function handleWebtoonWheel(e: WheelEvent) {
+  if (!(e.ctrlKey || e.metaKey)) return
+  e.preventDefault()
+  if (e.deltaY < 0) zoomIn()
+  else if (e.deltaY > 0) zoomOut()
+}
+
 function handleWebtoonScroll() {
   const container = webtoonContainer.value
   if (!container) return
@@ -212,7 +263,21 @@ function handleKeydown(e: KeyboardEvent) {
     handleClose()
     return
   }
-  if (mode.value === 'webtoon') return
+  if (mode.value === 'webtoon') {
+    if (e.ctrlKey || e.metaKey) {
+      if (e.key === '=' || e.key === '+') {
+        e.preventDefault()
+        zoomIn()
+      } else if (e.key === '-') {
+        e.preventDefault()
+        zoomOut()
+      } else if (e.key === '0') {
+        e.preventDefault()
+        resetZoom()
+      }
+    }
+    return
+  }
   if (e.key === 'ArrowRight') {
     e.preventDefault()
     goRightSide()
@@ -338,31 +403,50 @@ onBeforeUnmount(() => {
           <button
             class="px-2 py-1 inline-flex items-center gap-1 transition"
             :class="mode === 'webtoon' ? 'bg-[#4c8bf5] text-white' : 'hover:bg-white/[0.07] text-[#989fab]'"
-            title="条漫垂直滚动"
+            title="滚动模式（垂直连续阅读，支持缩放）"
             @click="mode = 'webtoon'; jumpToPage(currentPage)"
           >
             <ScrollText class="w-3.5 h-3.5" />
-            条漫
+            滚动
+          </button>
+        </div>
+
+        <!-- Scroll Mode Zoom Controls -->
+        <div
+          v-if="mode === 'webtoon'"
+          class="flex items-center rounded-md border border-white/[0.12] overflow-hidden"
+          title="调整页面宽度缩放（也支持 Ctrl + 滚轮）"
+        >
+          <button
+            type="button"
+            class="px-1.5 py-1 hover:bg-white/[0.08] text-[#989fab] hover:text-white disabled:opacity-35 transition"
+            :disabled="webtoonZoom <= MIN_ZOOM"
+            title="缩小 (Ctrl -)"
+            @click="zoomOut"
+          >
+            <Minus class="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            class="px-2 py-1 font-mono text-[11px] text-[#dce2ee] hover:bg-white/[0.08] min-w-[46px] text-center transition"
+            title="点击重置为 100% (Ctrl 0)"
+            @click="resetZoom"
+          >
+            {{ webtoonZoom }}%
+          </button>
+          <button
+            type="button"
+            class="px-1.5 py-1 hover:bg-white/[0.08] text-[#989fab] hover:text-white disabled:opacity-35 transition"
+            :disabled="webtoonZoom >= MAX_ZOOM"
+            title="放大 (Ctrl +)"
+            @click="zoomIn"
+          >
+            <Plus class="w-3.5 h-3.5" />
           </button>
         </div>
 
         <button
-          v-if="mode !== 'webtoon'"
-          class="px-2 py-1 rounded-md border transition inline-flex items-center gap-1"
-          :class="
-            rtl
-              ? 'border-[#4c8bf5]/60 bg-[#4c8bf5]/15 text-[#7cb0ff]'
-              : 'border-white/[0.12] text-[#989fab] hover:bg-white/[0.07]'
-          "
-          title="切换阅读方向（日漫 RTL / 常规 LTR）"
-          @click="rtl = !rtl"
-        >
-          <ArrowLeftRight class="w-3.5 h-3.5" />
-          {{ rtl ? '日漫 RTL' : '常规 LTR' }}
-        </button>
-
-        <button
-          v-if="mode !== 'webtoon'"
+          v-else
           class="px-2 py-1 rounded-md border transition inline-flex items-center gap-1"
           :class="
             fitWidth
@@ -399,13 +483,15 @@ onBeforeUnmount(() => {
     <div
       v-else-if="mode === 'webtoon'"
       ref="webtoonContainer"
-      class="flex-1 overflow-y-auto flex flex-col items-center py-4 gap-1 bg-zinc-950"
+      class="flex-1 overflow-auto flex flex-col items-center py-4 gap-1 bg-zinc-950"
       @scroll.passive="handleWebtoonScroll"
+      @wheel="handleWebtoonWheel"
     >
       <template v-for="p in manifest.pages" :key="p.index">
         <div
           v-if="volumeStartMap.has(p.index)"
-          class="max-w-3xl w-full py-2.5 px-4 my-2 rounded-lg bg-white/[0.06] border border-white/[0.09] text-xs text-[#b7c0d0] flex items-center justify-between gap-2"
+          :style="webtoonContentStyle"
+          class="py-2.5 px-4 my-2 rounded-lg bg-white/[0.06] border border-white/[0.09] text-xs text-[#b7c0d0] flex items-center justify-between gap-2 transition-[width] duration-150"
         >
           <span class="truncate font-medium">
             第 {{ volumeStartMap.get(p.index)!.index + 1 }} 卷 · {{ volumeStartMap.get(p.index)!.name }}
@@ -419,7 +505,8 @@ onBeforeUnmount(() => {
           :src="comicPageUrl(manifest.item_id, p.index)"
           :alt="p.name"
           loading="lazy"
-          class="max-w-3xl w-full h-auto block select-none"
+          :style="webtoonContentStyle"
+          class="h-auto block select-none transition-[width] duration-150"
         />
       </template>
     </div>
@@ -454,14 +541,14 @@ onBeforeUnmount(() => {
       <!-- Subtle Prev/Next Buttons -->
       <button
         class="absolute left-2 top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/40 hover:bg-black/70 text-zinc-200 transition"
-        :title="rtl ? '下一页' : '上一页'"
+        title="上一页"
         @click.stop="goLeftSide"
       >
         <ChevronLeft class="w-5 h-5" />
       </button>
       <button
         class="absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/40 hover:bg-black/70 text-zinc-200 transition"
-        :title="rtl ? '上一页' : '下一页'"
+        title="下一页"
         @click.stop="goRightSide"
       >
         <ChevronRight class="w-5 h-5" />
