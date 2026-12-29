@@ -174,6 +174,10 @@ function coverAspectClass(type: MediaType): string {
   return getCoverFrameSpec(type).aspectClass
 }
 
+function maxCardTags(type: MediaType): number {
+  return type === 'game' ? 6 : 3
+}
+
 function applyTheme(dark: boolean) {
   isDark.value = dark
   document.documentElement.classList.toggle('dark', dark)
@@ -1041,9 +1045,9 @@ function videoEpisodeCountBadge(item: Item): string | null {
                       {{ item.title }}
                     </h3>
 
-                    <div v-if="item.tags.length > 0" class="flex flex-wrap gap-1">
+                    <div v-if="item.tags.length > 0" class="flex flex-wrap items-center gap-1">
                       <span
-                        v-for="t in item.tags.slice(0, 3)"
+                        v-for="t in item.tags.slice(0, maxCardTags(item.media_type))"
                         :key="t.id"
                         class="inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded border truncate max-w-[120px]"
                         :class="tagPillClass(t.namespace)"
@@ -1052,10 +1056,10 @@ function videoEpisodeCountBadge(item: Item): string | null {
                         <span class="truncate">{{ t.name }}</span>
                       </span>
                       <span
-                        v-if="item.tags.length > 3"
-                        class="text-[10px] text-ds-muted self-center font-mono"
+                        v-if="item.tags.length > maxCardTags(item.media_type)"
+                        class="text-[10px] text-ds-muted font-mono whitespace-nowrap px-0.5"
                       >
-                        +{{ item.tags.length - 3 }}
+                        +{{ item.tags.length - maxCardTags(item.media_type) }}
                       </span>
                     </div>
 

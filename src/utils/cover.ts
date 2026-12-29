@@ -23,7 +23,7 @@ export const COVER_FRAME_SPECS: Record<MediaType, CoverFrameSpec> = {
   game: {
     aspectClass: 'aspect-[16/9]',
     frameRatio: 16 / 9,
-    gridClass: 'ds-grid-landscape-card',
+    gridClass: 'ds-grid-game-card',
     detailPlaceholderClass: 'w-60 aspect-[16/9]',
   },
   // ASMR (DLsite RJ covers are overwhelmingly 4:3 / 560x420)
