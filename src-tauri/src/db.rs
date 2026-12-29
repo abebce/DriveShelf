@@ -15,11 +15,12 @@ pub fn now_unix() -> i64 {
 pub fn open_db(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(db_path)
         .map_err(|e| format!("打开 SQLite 数据库失败 {}: {e}", db_path.display()))?;
-    // 移动硬盘安全策略：不使用 WAL，避免热拔插导致 -wal 损坏
+    // 移动硬盘安全策略：保持 DELETE 日志模式避免热拔插损坏 -wal，并设置 busy_timeout 支持 GUI 与 MCP 安全并发读写
     conn.execute_batch(
         "PRAGMA journal_mode = DELETE;
          PRAGMA synchronous = FULL;
-         PRAGMA foreign_keys = ON;",
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
     )
     .map_err(|e| format!("设置 SQLite PRAGMA 失败: {e}"))?;
     init_schema(&conn)?;

@@ -429,7 +429,7 @@ pub fn create_tag(state: State<'_, AppState>, raw_tag: String) -> Result<Tag, St
     db::create_tag(&conn, &raw_tag)
 }
 
-fn sync_items_sidecar(conn: &Connection, paths: &AppPaths, item_ids: &[String]) {
+pub fn sync_items_sidecar(conn: &Connection, paths: &AppPaths, item_ids: &[String]) {
     for item_id in item_ids {
         if let Ok(item) = db::get_item(conn, paths, item_id) {
             sync_item_sidecar(paths, &item);
@@ -559,7 +559,7 @@ pub fn set_item_cleared(
     Ok(item)
 }
 
-fn sync_item_sidecar(paths: &AppPaths, item: &Item) {
+pub fn sync_item_sidecar(paths: &AppPaths, item: &Item) {
     if let Ok(abs) = resolve_item_abs(paths, item) {
         let is_file = abs.is_file();
         let meta = SidecarMeta {

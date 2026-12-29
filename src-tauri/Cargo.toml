@@ -4,6 +4,15 @@ version = "0.1.0"
 description = "Portable minimal resource manager for external hard drives"
 authors = ["DriveShelf"]
 edition = "2021"
+default-run = "driveshelf"
+
+[[bin]]
+name = "driveshelf"
+path = "src/main.rs"
+
+[[bin]]
+name = "driveshelf-mcp"
+path = "src/bin/driveshelf_mcp.rs"
 
 [lib]
 name = "driveshelf_lib"
