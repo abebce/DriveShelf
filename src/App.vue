@@ -6,6 +6,7 @@ import {
   BookText,
   Check,
   CheckSquare,
+  ChevronDown,
   Clapperboard,
   Clock,
   Film,
@@ -14,6 +15,7 @@ import {
   HardDrive,
   Headphones,
   Layers,
+  ListFilter,
   Minus,
   Moon,
   Plus,
@@ -37,7 +39,12 @@ import SettingsPanel from './components/SettingsPanel.vue'
 import StarRating from './components/StarRating.vue'
 import TagSidebar from './components/TagSidebar.vue'
 import VideoEpisodesModal from './components/VideoEpisodesModal.vue'
-import { useLibraryStore, type RatingFilter, type ReviewFilter } from './stores/library'
+import {
+  useLibraryStore,
+  type ClearedFilter,
+  type RatingFilter,
+  type ReviewFilter,
+} from './stores/library'
 import type { Item, ItemUpdate, MediaType, TagNamespace } from './types'
 import {
   displayTagFilter,
@@ -199,6 +206,7 @@ watch(
     store.activeLibraryId,
     store.sortBy,
     store.ratingFilter,
+    store.clearedFilter,
     store.reviewFilter,
     store.untaggedOnly,
   ],
@@ -223,18 +231,62 @@ function selectNav(key: MediaType) {
   store.switchNav(key)
 }
 
-function toggleRatingFilter(val: RatingFilter) {
-  store.ratingFilter = store.ratingFilter === val ? 'all' : val
+const showRatingMenu = ref(false)
+const showCleanupFilterMenu = ref(false)
+
+const RATING_LABELS: Record<RatingFilter, string> = {
+  all: '评分',
+  '5': '5 星',
+  '4': '4 星',
+  '3': '3 星',
+  '2': '2 星',
+  '1': '1 星',
+  '4plus': '4 星以上',
+  '3plus': '3 星以上',
+  unrated: '未评分',
+}
+
+const activeRatingLabel = computed(() => RATING_LABELS[store.ratingFilter])
+
+const cleanupFilterCount = computed(
+  () =>
+    (store.untaggedOnly ? 1 : 0) +
+    (store.ratingFilter === 'unrated' ? 1 : 0) +
+    (store.reviewFilter !== 'all' ? 1 : 0),
+)
+
+const isQuickFilterClear = computed(
+  () =>
+    store.ratingFilter === 'all' &&
+    store.clearedFilter === 'all' &&
+    store.reviewFilter === 'all' &&
+    !store.untaggedOnly,
+)
+
+function setRatingFilter(val: RatingFilter) {
+  store.ratingFilter = val
+  showRatingMenu.value = false
+}
+
+function toggleClearedFilter(val: ClearedFilter) {
+  store.clearedFilter = store.clearedFilter === val ? 'all' : val
 }
 
 function toggleReviewFilter(val: ReviewFilter) {
   store.reviewFilter = store.reviewFilter === val ? 'all' : val
 }
 
+function closeFilterMenus() {
+  showRatingMenu.value = false
+  showCleanupFilterMenu.value = false
+}
+
 function resetQuickFilters() {
   store.ratingFilter = 'all'
+  store.clearedFilter = 'all'
   store.reviewFilter = 'all'
   store.untaggedOnly = false
+  closeFilterMenus()
 }
 
 function handleCardClick(item: Item) {
@@ -715,12 +767,19 @@ function isGameCleared(item: Item): boolean {
             </button>
           </div>
 
-          <!-- Quick Rating / Status Pills -->
+          <!-- Clean Backdrop to Dismiss Filter Dropdowns -->
+          <div
+            v-if="showRatingMenu || showCleanupFilterMenu"
+            class="fixed inset-0 z-20"
+            @click="closeFilterMenus"
+          />
+
+          <!-- All Pill -->
           <button
             type="button"
             class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition"
             :class="
-              store.ratingFilter === 'all' && store.reviewFilter === 'all' && !store.untaggedOnly
+              isQuickFilterClear
                 ? 'border-ds-accent/40 bg-[var(--accent-soft)] text-ds-accent'
                 : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
             "
@@ -729,96 +788,210 @@ function isGameCleared(item: Item): boolean {
             全部
           </button>
 
-          <button
-            type="button"
-            class="px-2.5 py-1 rounded-full text-[11px] font-medium border inline-flex items-center gap-1 transition"
-            :class="
-              store.ratingFilter === '5'
-                ? 'border-amber-500/40 bg-amber-500/15 text-amber-500 dark:text-amber-300'
-                : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
-            "
-            @click="toggleRatingFilter('5')"
-          >
-            <Star class="w-3 h-3 fill-amber-400 text-amber-400" />
-            5星神作
-          </button>
+          <!-- Star Rating Dropdown (Exact 1-5, 4+, 3+, Unrated) -->
+          <div class="relative z-30">
+            <button
+              type="button"
+              class="px-2.5 py-1 rounded-full text-[11px] font-medium border inline-flex items-center gap-1 transition"
+              :class="
+                store.ratingFilter !== 'all'
+                  ? 'border-amber-500/45 bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                  : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
+              "
+              @click="showCleanupFilterMenu = false; showRatingMenu = !showRatingMenu"
+            >
+              <Star
+                class="w-3 h-3"
+                :class="store.ratingFilter !== 'all' && store.ratingFilter !== 'unrated' ? 'fill-amber-400 text-amber-400' : ''"
+              />
+              <span>{{ activeRatingLabel }}</span>
+              <X
+                v-if="store.ratingFilter !== 'all'"
+                class="w-3 h-3 opacity-75 hover:opacity-100 ml-0.5"
+                @click.stop="setRatingFilter('all')"
+              />
+              <ChevronDown v-else class="w-3 h-3 opacity-65" />
+            </button>
 
-          <button
-            type="button"
-            class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition"
-            :class="
-              store.ratingFilter === '4plus'
-                ? 'border-amber-500/40 bg-amber-500/15 text-amber-500 dark:text-amber-300'
-                : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
-            "
-            @click="toggleRatingFilter('4plus')"
-          >
-            4星以上
-          </button>
+            <div
+              v-if="showRatingMenu"
+              class="absolute left-0 top-full mt-1.5 w-44 rounded-xl border border-ds-subtle bg-ds-surface shadow-2xl p-1.5 space-y-0.5 text-xs"
+            >
+              <button
+                type="button"
+                class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
+                :class="store.ratingFilter === 'all' ? 'bg-[var(--accent-soft)] text-ds-accent font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
+                @click="setRatingFilter('all')"
+              >
+                <span>全部评分</span>
+                <Check v-if="store.ratingFilter === 'all'" class="w-3.5 h-3.5" />
+              </button>
 
-          <button
-            type="button"
-            class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition"
-            :class="
-              store.ratingFilter === 'unrated'
-                ? 'border-ds-accent/40 bg-[var(--accent-soft)] text-ds-accent'
-                : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
-            "
-            @click="toggleRatingFilter('unrated')"
-          >
-            未评分
-          </button>
+              <div class="my-1 border-t border-ds-hairline" />
+              <div class="px-2 py-0.5 text-[10px] text-ds-muted">快捷区间</div>
+              <button
+                v-for="opt in ([['4plus', '4 星以上'], ['3plus', '3 星以上']] as const)"
+                :key="opt[0]"
+                type="button"
+                class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
+                :class="store.ratingFilter === opt[0] ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300 font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
+                @click="setRatingFilter(opt[0])"
+              >
+                <span>{{ opt[1] }}</span>
+                <Check v-if="store.ratingFilter === opt[0]" class="w-3.5 h-3.5" />
+              </button>
 
-          <button
-            type="button"
-            class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition"
-            :class="
-              store.untaggedOnly
-                ? 'border-ds-accent/40 bg-[var(--accent-soft)] text-ds-accent'
-                : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
-            "
-            @click="store.untaggedOnly = !store.untaggedOnly"
-          >
-            未打标
-          </button>
+              <div class="my-1 border-t border-ds-hairline" />
+              <div class="px-2 py-0.5 text-[10px] text-ds-muted">精确星级</div>
+              <button
+                v-for="n in ([5, 4, 3, 2, 1] as const)"
+                :key="n"
+                type="button"
+                class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
+                :class="store.ratingFilter === String(n) ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300 font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
+                @click="setRatingFilter(String(n) as RatingFilter)"
+              >
+                <span class="inline-flex items-center gap-1">
+                  <span class="text-amber-400 tracking-tighter text-[11px]">{{ '★'.repeat(n) }}</span>
+                  <span class="text-ds-muted text-[11px]">{{ n }} 星</span>
+                </span>
+                <Check v-if="store.ratingFilter === String(n)" class="w-3.5 h-3.5" />
+              </button>
 
-          <button
-            type="button"
-            class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition"
-            :class="
-              store.reviewFilter === 'has_review'
-                ? 'border-ds-accent/40 bg-[var(--accent-soft)] text-ds-accent'
-                : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
-            "
-            @click="toggleReviewFilter('has_review')"
-          >
-            有评价
-          </button>
+              <div class="my-1 border-t border-ds-hairline" />
+              <button
+                type="button"
+                class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
+                :class="store.ratingFilter === 'unrated' ? 'bg-[var(--accent-soft)] text-ds-accent font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
+                @click="setRatingFilter('unrated')"
+              >
+                <span>未评分</span>
+                <Check v-if="store.ratingFilter === 'unrated'" class="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
 
-          <button
-            type="button"
-            class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition"
-            :class="
-              store.reviewFilter === 'no_review'
-                ? 'border-ds-accent/40 bg-[var(--accent-soft)] text-ds-accent'
-                : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
-            "
-            @click="toggleReviewFilter('no_review')"
-          >
-            无评价
-          </button>
+          <!-- Game-Only Cleared Status Pills (linked directly to green stamp) -->
+          <template v-if="store.activeNav === 'game'">
+            <span class="h-3.5 w-px bg-ds-hairline mx-0.5" />
+            <button
+              type="button"
+              class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition"
+              :class="
+                store.clearedFilter === 'cleared'
+                  ? 'border-emerald-700/45 bg-emerald-700/15 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-600/20 dark:text-emerald-300'
+                  : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
+              "
+              @click="toggleClearedFilter('cleared')"
+            >
+              已通关
+            </button>
+            <button
+              type="button"
+              class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition"
+              :class="
+                store.clearedFilter === 'uncleared'
+                  ? 'border-ds-accent/40 bg-[var(--accent-soft)] text-ds-accent'
+                  : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
+              "
+              @click="toggleClearedFilter('uncleared')"
+            >
+              未通关
+            </button>
+          </template>
 
-          <!-- Comic-only quick entry to Smart Multi-Volume Auto Grouping -->
-          <button
-            v-if="store.activeNav === 'comic'"
-            type="button"
-            class="ml-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border border-sky-500/35 bg-sky-500/10 text-sky-600 dark:text-sky-300 hover:bg-sky-500/20 transition"
-            title="自动识别同系列分卷与可追加的新卷，一键合并为合集卡片（绝不移动硬盘文件）"
-            @click="store.showVolumeGroupModal = true"
-          >
-            <Layers class="w-3 h-3" />
-            自动识别分卷
-          </button>
+          <!-- Right Group: Low-frequency Cleanup Filters + Comic Auto-Group -->
+          <div class="ml-auto flex items-center gap-1.5">
+            <div class="relative z-30">
+              <button
+                type="button"
+                class="px-2.5 py-1 rounded-full text-[11px] font-medium border inline-flex items-center gap-1 transition"
+                :class="
+                  cleanupFilterCount > 0
+                    ? 'border-ds-accent/40 bg-[var(--accent-soft)] text-ds-accent'
+                    : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
+                "
+                title="按缺少标签、缺少评分或评语状态筛选，方便批量整理"
+                @click="showRatingMenu = false; showCleanupFilterMenu = !showCleanupFilterMenu"
+              >
+                <ListFilter class="w-3 h-3" />
+                <span>待整理</span>
+                <span
+                  v-if="cleanupFilterCount > 0"
+                  class="px-1 leading-tight rounded-full bg-ds-accent text-white text-[10px] font-mono"
+                >
+                  {{ cleanupFilterCount }}
+                </span>
+                <ChevronDown class="w-3 h-3 opacity-65" />
+              </button>
+
+              <div
+                v-if="showCleanupFilterMenu"
+                class="absolute right-0 top-full mt-1.5 w-48 rounded-xl border border-ds-subtle bg-ds-surface shadow-2xl p-1.5 space-y-0.5 text-xs"
+              >
+                <div class="px-2 py-1 text-[10px] text-ds-muted">筛选缺少资料的作品</div>
+                <button
+                  type="button"
+                  class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
+                  :class="store.untaggedOnly ? 'bg-[var(--accent-soft)] text-ds-accent font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
+                  @click="store.untaggedOnly = !store.untaggedOnly"
+                >
+                  <span>还没打标签</span>
+                  <Check v-if="store.untaggedOnly" class="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
+                  :class="store.ratingFilter === 'unrated' ? 'bg-[var(--accent-soft)] text-ds-accent font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
+                  @click="store.ratingFilter = store.ratingFilter === 'unrated' ? 'all' : 'unrated'"
+                >
+                  <span>还没评分</span>
+                  <Check v-if="store.ratingFilter === 'unrated'" class="w-3.5 h-3.5" />
+                </button>
+                <div class="my-1 border-t border-ds-hairline" />
+                <button
+                  type="button"
+                  class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
+                  :class="store.reviewFilter === 'no_review' ? 'bg-[var(--accent-soft)] text-ds-accent font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
+                  @click="toggleReviewFilter('no_review')"
+                >
+                  <span>没写评语</span>
+                  <Check v-if="store.reviewFilter === 'no_review'" class="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
+                  :class="store.reviewFilter === 'has_review' ? 'bg-[var(--accent-soft)] text-ds-accent font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
+                  @click="toggleReviewFilter('has_review')"
+                >
+                  <span>已写评语</span>
+                  <Check v-if="store.reviewFilter === 'has_review'" class="w-3.5 h-3.5" />
+                </button>
+                <template v-if="cleanupFilterCount > 0">
+                  <div class="my-1 border-t border-ds-hairline" />
+                  <button
+                    type="button"
+                    class="w-full px-2.5 py-1 rounded-lg text-center text-[11px] text-ds-muted hover:text-ds-primary hover:bg-ds-hover transition"
+                    @click="store.untaggedOnly = false; store.reviewFilter = 'all'; if (store.ratingFilter === 'unrated') store.ratingFilter = 'all'; closeFilterMenus()"
+                  >
+                    清空待整理筛选
+                  </button>
+                </template>
+              </div>
+            </div>
+
+            <!-- Comic-only quick entry to Smart Multi-Volume Auto Grouping -->
+            <button
+              v-if="store.activeNav === 'comic'"
+              type="button"
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border border-sky-500/35 bg-sky-500/10 text-sky-600 dark:text-sky-300 hover:bg-sky-500/20 transition"
+              title="自动识别同系列分卷与可追加的新卷，一键合并为合集卡片（绝不移动硬盘文件）"
+              @click="store.showVolumeGroupModal = true"
+            >
+              <Layers class="w-3 h-3" />
+              自动识别分卷
+            </button>
+          </div>
         </div>
 
         <!-- Active Tag Filter Pills (Clean display, no English prefix) -->

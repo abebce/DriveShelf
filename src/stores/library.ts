@@ -40,7 +40,8 @@ import {
 } from '../utils/reader'
 import { pruneEmptyTabGroups, resolveNextActiveTabId, TAB_GROUP_COLORS } from '../utils/tabs'
 
-export type RatingFilter = 'all' | '5' | '4plus' | 'unrated'
+export type RatingFilter = 'all' | '5' | '4' | '3' | '2' | '1' | '4plus' | '3plus' | 'unrated'
+export type ClearedFilter = 'all' | 'cleared' | 'uncleared'
 export type ReviewFilter = 'all' | 'has_review' | 'no_review'
 export type SortOption =
   | 'manual'
@@ -71,6 +72,7 @@ export const useLibraryStore = defineStore('library', () => {
   const searchQuery = ref('')
   const selectedTagFilters = ref<string[]>([])
   const ratingFilter = ref<RatingFilter>('all')
+  const clearedFilter = ref<ClearedFilter>('all')
   const reviewFilter = ref<ReviewFilter>('all')
   const untaggedOnly = ref(false)
   const sortBy = ref<SortOption>('updated_desc')
@@ -142,6 +144,7 @@ export const useLibraryStore = defineStore('library', () => {
   const hasActiveQuickFilters = computed(
     () =>
       ratingFilter.value !== 'all' ||
+      clearedFilter.value !== 'all' ||
       reviewFilter.value !== 'all' ||
       untaggedOnly.value ||
       selectedTagFilters.value.length > 0,
@@ -150,6 +153,7 @@ export const useLibraryStore = defineStore('library', () => {
   function clearFilters() {
     selectedTagFilters.value = []
     ratingFilter.value = 'all'
+    clearedFilter.value = 'all'
     reviewFilter.value = 'all'
     untaggedOnly.value = false
   }
@@ -251,6 +255,7 @@ export const useLibraryStore = defineStore('library', () => {
             search: searchQuery.value.trim() || undefined,
             tag_filters: selectedTagFilters.value,
             rating_filter: ratingFilter.value !== 'all' ? ratingFilter.value : undefined,
+            cleared_filter: clearedFilter.value !== 'all' ? clearedFilter.value : undefined,
             untagged_only: untaggedOnly.value ? true : undefined,
             review_filter: reviewFilter.value !== 'all' ? reviewFilter.value : undefined,
             sort_by: sortBy.value,
@@ -1098,6 +1103,7 @@ export const useLibraryStore = defineStore('library', () => {
     searchQuery,
     selectedTagFilters,
     ratingFilter,
+    clearedFilter,
     reviewFilter,
     untaggedOnly,
     hasActiveQuickFilters,

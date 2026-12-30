@@ -111,6 +111,8 @@ pub struct ItemQuery {
     pub search: Option<String>,
     pub tag_filters: Vec<String>,
     pub rating_filter: Option<String>,
+    #[serde(default)]
+    pub cleared_filter: Option<String>,
     pub untagged_only: Option<bool>,
     pub review_filter: Option<String>,
     pub sort_by: Option<String>,

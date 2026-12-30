@@ -70,6 +70,7 @@ export interface ItemQuery {
   search?: string
   tag_filters?: string[]
   rating_filter?: string
+  cleared_filter?: string
   untagged_only?: boolean
   review_filter?: string
   sort_by?: string

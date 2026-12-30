@@ -1097,9 +1097,21 @@ pub fn query_items(
     if let Some(rating_filter) = q.rating_filter.as_deref() {
         match rating_filter {
             "5" => where_clauses.push("IFNULL(i.rating, 0) >= 5.0".to_string()),
+            "4" => where_clauses.push("(i.rating >= 4.0 AND i.rating < 5.0)".to_string()),
+            "3" => where_clauses.push("(i.rating >= 3.0 AND i.rating < 4.0)".to_string()),
+            "2" => where_clauses.push("(i.rating >= 2.0 AND i.rating < 3.0)".to_string()),
+            "1" => where_clauses.push("(i.rating >= 1.0 AND i.rating < 2.0)".to_string()),
             "4plus" => where_clauses.push("IFNULL(i.rating, 0) >= 4.0".to_string()),
+            "3plus" => where_clauses.push("IFNULL(i.rating, 0) >= 3.0".to_string()),
             "rated" => where_clauses.push("i.rating IS NOT NULL AND i.rating > 0".to_string()),
             "unrated" => where_clauses.push("(i.rating IS NULL OR i.rating <= 0)".to_string()),
+            _ => {}
+        }
+    }
+    if let Some(cleared_filter) = q.cleared_filter.as_deref() {
+        match cleared_filter {
+            "cleared" => where_clauses.push("i.is_cleared = 1".to_string()),
+            "uncleared" => where_clauses.push("i.is_cleared = 0".to_string()),
             _ => {}
         }
     }
@@ -2592,6 +2604,58 @@ mod tests {
         .unwrap();
         assert_eq!(unrated.len(), 1);
         assert_eq!(unrated[0].id, "g2");
+
+        // 精确星级 & 3星以上 & 通关状态筛选
+        conn.execute("UPDATE items SET rating = 3.0, is_cleared = 1 WHERE id = 'g2'", [])
+            .unwrap();
+        let exact3 = query_items(
+            &conn,
+            &paths,
+            &ItemQuery {
+                rating_filter: Some("3".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(exact3.len(), 1);
+        assert_eq!(exact3[0].id, "g2");
+
+        let three_plus = query_items(
+            &conn,
+            &paths,
+            &ItemQuery {
+                rating_filter: Some("3plus".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(three_plus.len(), 2);
+
+        let cleared_only = query_items(
+            &conn,
+            &paths,
+            &ItemQuery {
+                cleared_filter: Some("cleared".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared_only.len(), 1);
+        assert_eq!(cleared_only[0].id, "g2");
+
+        let uncleared_only = query_items(
+            &conn,
+            &paths,
+            &ItemQuery {
+                cleared_filter: Some("uncleared".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(uncleared_only.len(), 1);
+        assert_eq!(uncleared_only[0].id, "g1");
+        conn.execute("UPDATE items SET rating = NULL, is_cleared = 0 WHERE id = 'g2'", [])
+            .unwrap();
 
         // 未打标筛选 + 批量打标 + 批量移除
         let untagged = query_items(
