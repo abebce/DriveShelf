@@ -25,6 +25,7 @@ import {
   RefreshCw,
   Settings2,
   Tag as TagIcon,
+  Trash2,
   Unlink,
   X,
 } from 'lucide-vue-next'
@@ -76,6 +77,8 @@ const emit = defineEmits<{
   splitComicCollection: [collectionId: string]
   openEpisodes: [item: Item]
   openFolder: [itemId: string]
+  deleteComic: [itemId: string]
+  deleteComicVolume: [collectionId: string, childId: string]
   regenerateCover: [itemId: string]
   openCoverCrop: [item: Item]
   setCoverFile: [itemId: string, imagePath: string]
@@ -116,6 +119,12 @@ const comicVolumes = ref<{ id?: string; title: string; rawName?: string }[]>([])
 const loadingVolumes = ref(false)
 const confirmSplit = ref(false)
 const confirmRemoveVolId = ref<string | null>(null)
+const deleteConfirm = ref<
+  | null
+  | { kind: 'item' }
+  | { kind: 'volume'; childId: string; title: string; rawName: string }
+>(null)
+const deletingComic = ref(false)
 const showAppendPicker = ref(false)
 const appendSearch = ref('')
 const appendSelectedIds = ref<string[]>([])
@@ -159,6 +168,43 @@ function handleRemoveVolume(childId: string) {
   emit('removeComicVolume', props.item.id, childId)
 }
 
+function openDeleteItemConfirm() {
+  if (props.item.media_type !== 'comic') return
+  deleteConfirm.value = { kind: 'item' }
+}
+
+function openDeleteVolumeConfirm(vol: { id?: string; title: string; rawName?: string }) {
+  if (!vol.id) return
+  confirmRemoveVolId.value = null
+  deleteConfirm.value = {
+    kind: 'volume',
+    childId: vol.id,
+    title: vol.title,
+    rawName: vol.rawName ?? vol.title,
+  }
+}
+
+function cancelDeleteConfirm() {
+  if (deletingComic.value) return
+  deleteConfirm.value = null
+}
+
+function submitDeleteConfirm() {
+  if (!deleteConfirm.value || deletingComic.value) return
+  const target = deleteConfirm.value
+  deletingComic.value = true
+  if (target.kind === 'item') {
+    emit('deleteComic', props.item.id)
+  } else {
+    emit('deleteComicVolume', props.item.id, target.childId)
+  }
+  // 异步删除完成后若对话框仍停留在当前项（例如失败或删除合集内单卷），恢复按钮状态
+  window.setTimeout(() => {
+    deletingComic.value = false
+    deleteConfirm.value = null
+  }, 400)
+}
+
 const isMultiVolumeComic = computed(
   () =>
     props.item.media_type === 'comic' &&
@@ -169,6 +215,8 @@ async function refreshComicVolumes(item: Item) {
   comicVolumes.value = []
   confirmSplit.value = false
   confirmRemoveVolId.value = null
+  deleteConfirm.value = null
+  deletingComic.value = false
   showAppendPicker.value = false
   appendSelectedIds.value = []
   appendSearch.value = ''
@@ -762,6 +810,10 @@ function onWindowPaste(e: ClipboardEvent) {
 function onWindowKeydown(e: KeyboardEvent) {
   if (props.suppressed) return
   if (e.key === 'Escape') {
+    if (deleteConfirm.value) {
+      cancelDeleteConfirm()
+      return
+    }
     if (tagDropdownOpen.value) {
       tagDropdownOpen.value = false
       return
@@ -1127,6 +1179,18 @@ onBeforeUnmount(() => {
               </button>
 
               <button
+                v-if="item.media_type === 'comic'"
+                type="button"
+                class="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-rose-500/35 bg-ds-surface text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 hover:border-rose-500/60 transition"
+                title="移入 Windows 回收站（可恢复）"
+                aria-label="删除漫画"
+                @click="openDeleteItemConfirm"
+              >
+                <Trash2 class="w-4 h-4" />
+              </button>
+
+              <button
+                v-else
                 type="button"
                 class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg text-xs font-medium border border-ds-subtle bg-ds-surface hover:bg-ds-hover text-ds-primary transition"
                 @click="emit('openFolder', item.id)"
@@ -1420,6 +1484,17 @@ onBeforeUnmount(() => {
               </button>
 
               <button
+                v-if="item.is_collection && vol.id"
+                type="button"
+                class="shrink-0 p-1.5 rounded-md border border-transparent text-ds-muted opacity-0 group-hover:opacity-100 hover:text-rose-500 hover:bg-rose-500/10 hover:border-rose-500/30 transition"
+                title="将该分卷移入回收站（可恢复）"
+                aria-label="删除该分卷"
+                @click="openDeleteVolumeConfirm(vol)"
+              >
+                <Trash2 class="w-3.5 h-3.5" />
+              </button>
+
+              <button
                 type="button"
                 class="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-ds-subtle text-[11px] font-medium text-ds-secondary hover:text-white hover:bg-ds-accent hover:border-ds-accent transition"
                 @click="emit('openComicVolume', item, idx)"
@@ -1544,6 +1619,91 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </section>
+      </div>
+    </div>
+
+    <!-- Comic Recycle-Bin Delete Confirmation Overlay -->
+    <div
+      v-if="deleteConfirm"
+      class="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4"
+      @click.self="cancelDeleteConfirm"
+    >
+      <div class="w-full max-w-md rounded-2xl border border-ds-subtle bg-ds-surface shadow-2xl overflow-hidden">
+        <div class="px-5 pt-5 pb-4 space-y-3">
+          <div class="flex items-start gap-3">
+            <div class="w-9 h-9 rounded-xl bg-rose-500/12 border border-rose-500/30 flex items-center justify-center shrink-0 text-rose-500">
+              <Trash2 class="w-4 h-4" />
+            </div>
+            <div class="min-w-0 space-y-1">
+              <h3 class="text-sm font-semibold text-ds-primary">
+                <template v-if="deleteConfirm.kind === 'volume'">
+                  确定将此分卷移入回收站？
+                </template>
+                <template v-else-if="item.is_collection">
+                  确定将整套合集（共 {{ comicVolumes.length || item.volume_count }} 卷）移入回收站？
+                </template>
+                <template v-else>
+                  确定将这部漫画移入回收站？
+                </template>
+              </h3>
+              <p class="text-xs text-ds-secondary leading-relaxed">
+                对应的隐藏 <code class="px-1 py-0.5 rounded bg-ds-inset font-mono text-[11px]">.json</code> 侧边文件与卡片记录将一并清理，文件仍可在 Windows 回收站中恢复。
+              </p>
+            </div>
+          </div>
+
+          <div class="rounded-xl border border-ds-hairline bg-ds-inset px-3 py-2.5 text-xs space-y-1 max-h-40 overflow-y-auto">
+            <template v-if="deleteConfirm.kind === 'volume'">
+              <div class="font-medium text-ds-primary break-all">{{ deleteConfirm.title }}</div>
+              <div class="font-mono text-[11px] text-ds-muted break-all">{{ deleteConfirm.rawName }}</div>
+            </template>
+            <template v-else-if="item.is_collection && comicVolumes.length > 0">
+              <div
+                v-for="(vol, idx) in comicVolumes"
+                :key="vol.id ?? vol.title"
+                class="flex items-start gap-1.5 text-[11px]"
+              >
+                <span class="font-mono text-ds-muted shrink-0">第 {{ idx + 1 }} 卷</span>
+                <span class="font-mono text-ds-primary break-all">{{ vol.rawName ?? vol.title }}</span>
+              </div>
+            </template>
+            <template v-else-if="item.is_collection">
+              <div class="font-medium text-ds-primary break-all">{{ item.title }}</div>
+              <div class="text-[11px] text-ds-muted">正在读取分卷列表，确认后会删除该合集包含的全部 {{ item.volume_count }} 卷。</div>
+            </template>
+            <template v-else>
+              <div class="font-medium text-ds-primary break-all">{{ item.title }}</div>
+              <div class="font-mono text-[11px] text-ds-muted break-all">{{ item.rel_path }}</div>
+            </template>
+          </div>
+
+          <p
+            v-if="deleteConfirm.kind === 'volume' && comicVolumes.length <= 2"
+            class="text-[11px] text-amber-600 dark:text-amber-400"
+          >
+            提示：删除后合集仅剩 1 卷，将自动恢复为独立漫画卡片。
+          </p>
+        </div>
+
+        <div class="px-5 py-3 border-t border-ds-hairline bg-ds-sidebar/50 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            class="px-3.5 py-1.5 rounded-lg border border-ds-subtle bg-ds-surface hover:bg-ds-hover text-xs font-medium text-ds-primary transition disabled:opacity-50"
+            :disabled="deletingComic"
+            @click="cancelDeleteConfirm"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold shadow-sm transition disabled:opacity-60"
+            :disabled="deletingComic"
+            @click="submitDeleteConfirm"
+          >
+            <Trash2 class="w-3.5 h-3.5" />
+            {{ deletingComic ? '删除中...' : '移入回收站' }}
+          </button>
+        </div>
       </div>
     </div>
   </div>

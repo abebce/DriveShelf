@@ -17,6 +17,7 @@ import type {
   ComicVolumeGroupProposal,
   CoverSourceInfo,
   CropRect,
+  DeleteComicResult,
   EnvironmentInfo,
   Item,
   ItemUpdate,
@@ -1249,6 +1250,63 @@ export const useLibraryStore = defineStore('library', () => {
     }
   }
 
+  async function deleteComicItem(itemId: string) {
+    try {
+      const res = await invoke<DeleteComicResult>('delete_comic_item', { itemId })
+      const deletedSet = new Set(res.deleted_ids)
+      for (const id of deletedSet) {
+        if (comicTabs.value.some((t) => t.id === id)) {
+          closeComicTab(id)
+        }
+      }
+      if (selectedItemId.value && deletedSet.has(selectedItemId.value)) {
+        selectedItemId.value = null
+      }
+      batchSelectedIds.value = batchSelectedIds.value.filter((id) => !deletedSet.has(id))
+      coverVersion.value += 1
+      const parts: string[] = []
+      if (res.recycled_files > 0) parts.push(`${res.recycled_files} 个文件/目录`)
+      if (res.recycled_sidecars > 0) parts.push(`${res.recycled_sidecars} 个 .json`)
+      const suffix = parts.length > 0 ? `（${parts.join('、')}）` : '（仅清理卡片记录）'
+      showToast(`已移入回收站${suffix}`, 'success')
+      await refreshAll()
+      return true
+    } catch (e) {
+      showToast(String(e), 'error')
+      return false
+    }
+  }
+
+  async function deleteComicVolume(collectionId: string, childId: string) {
+    try {
+      const res = await invoke<DeleteComicResult>('delete_comic_volume', { collectionId, childId })
+      const deletedSet = new Set(res.deleted_ids)
+      for (const id of deletedSet) {
+        if (comicTabs.value.some((t) => t.id === id)) {
+          closeComicTab(id)
+        }
+      }
+      if (comicTabs.value.some((t) => t.id === collectionId)) {
+        closeComicTab(collectionId)
+      }
+      batchSelectedIds.value = batchSelectedIds.value.filter((id) => !deletedSet.has(id))
+      coverVersion.value += 1
+      if (res.collection_dissolved) {
+        if (selectedItemId.value === collectionId) {
+          selectedItemId.value = null
+        }
+        showToast('分卷已移入回收站，剩余 1 卷已恢复为独立卡片', 'success')
+      } else {
+        showToast('分卷已移入回收站并同步清理对应 .json', 'success')
+      }
+      await refreshAll()
+      return true
+    } catch (e) {
+      showToast(String(e), 'error')
+      return false
+    }
+  }
+
   function toggleTagFilter(tagStr: string) {
     const idx = selectedTagFilters.value.indexOf(tagStr)
     if (idx >= 0) {
@@ -1381,6 +1439,8 @@ export const useLibraryStore = defineStore('library', () => {
     applyTitleCleanup,
     openExternalFile,
     openFolder,
+    deleteComicItem,
+    deleteComicVolume,
     toggleTagFilter,
     jumpToTagFilter,
     showToast,

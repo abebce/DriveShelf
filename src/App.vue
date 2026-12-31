@@ -1549,6 +1549,8 @@ function isGameCleared(item: Item): boolean {
       @split-comic-collection="store.splitComicCollection"
       @open-episodes="store.openVideoEpisodes"
       @open-folder="store.openFolder"
+      @delete-comic="store.deleteComicItem"
+      @delete-comic-volume="store.deleteComicVolume"
       @regenerate-cover="store.regenerateCover"
       @open-cover-crop="store.openCoverCrop"
       @set-cover-file="store.setItemCoverFromFile"

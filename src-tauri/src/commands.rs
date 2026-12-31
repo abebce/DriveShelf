@@ -4,8 +4,8 @@ use crate::media::{self, ComicCache};
 use crate::models::{
     AppConfig, AudioManifest, CleanupApplyEntry, CleanupProposal, ComicManifest,
     ComicVolumeGroupApplyEntry, ComicVolumeGroupProposal, CoverCropMeta, CoverSourceInfo,
-    CropRect, EnvironmentInfo, Item, ItemQuery, ItemUpdate, Library, NovelChapterContent,
-    NovelManifest, NovelSearchHit, ScanResult, SidecarMeta, Tag, VideoManifest,
+    CropRect, DeleteComicResult, EnvironmentInfo, Item, ItemQuery, ItemUpdate, Library,
+    NovelChapterContent, NovelManifest, NovelSearchHit, ScanResult, SidecarMeta, Tag, VideoManifest,
 };
 use crate::novel::{self, NovelCache};
 use crate::portable::AppPaths;
@@ -658,6 +658,291 @@ pub fn open_item_folder(state: State<'_, AppState>, item_id: String) -> Result<(
         .spawn()
         .map_err(|e| format!("打开文件夹失败: {e}"))?;
     Ok(())
+}
+
+#[cfg(windows)]
+mod recycle_bin {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    const FO_DELETE: u32 = 3;
+    const FOF_SILENT: u16 = 0x0004;
+    const FOF_NOCONFIRMATION: u16 = 0x0010;
+    const FOF_ALLOWUNDO: u16 = 0x0040;
+    const FOF_NOERRORUI: u16 = 0x0400;
+
+    #[repr(C)]
+    struct ShFileOpStructW {
+        hwnd: *mut c_void,
+        w_func: u32,
+        p_from: *const u16,
+        p_to: *const u16,
+        f_flags: u16,
+        f_any_operations_aborted: i32,
+        h_name_mappings: *mut c_void,
+        lpsz_progress_title: *const u16,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHFileOperationW(lp_file_op: *mut ShFileOpStructW) -> i32;
+    }
+
+    pub fn normalize_for_shell(path: &Path) -> PathBuf {
+        let s = path.to_string_lossy();
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        PathBuf::from(stripped.replace('/', "\\"))
+    }
+
+    pub fn encode_double_null_utf16(path: &Path) -> Vec<u16> {
+        let clean = normalize_for_shell(path);
+        clean
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+        let clean = normalize_for_shell(path);
+        if !clean.exists() {
+            return Ok(());
+        }
+        let wide = encode_double_null_utf16(&clean);
+        let mut op = ShFileOpStructW {
+            hwnd: std::ptr::null_mut(),
+            w_func: FO_DELETE,
+            p_from: wide.as_ptr(),
+            p_to: std::ptr::null(),
+            f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT,
+            f_any_operations_aborted: 0,
+            h_name_mappings: std::ptr::null_mut(),
+            lpsz_progress_title: std::ptr::null(),
+        };
+        let code = unsafe { SHFileOperationW(&mut op) };
+        if code != 0 {
+            return Err(format!("移入回收站失败（错误码 {code}）: {}", clean.display()));
+        }
+        if op.f_any_operations_aborted != 0 {
+            return Err(format!("移入回收站操作被取消或中断: {}", clean.display()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+mod recycle_bin {
+    use std::path::Path;
+
+    pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+        if !path.exists() {
+            return Ok(());
+        }
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).map_err(|e| format!("删除目录失败 {}: {e}", path.display()))
+        } else {
+            std::fs::remove_file(path).map_err(|e| format!("删除文件失败 {}: {e}", path.display()))
+        }
+    }
+}
+
+fn collect_sidecar_candidates(abs: &Path, existed: bool, is_file: bool) -> Vec<PathBuf> {
+    if existed {
+        if is_file {
+            vec![scanner::sidecar_path_for(abs, true)]
+        } else {
+            // 文件夹内部的 .driveshelf.json 会随文件夹整体进入回收站，无需重复处理
+            Vec::new()
+        }
+    } else {
+        // 文件/目录已不在硬盘上时，顺手检测两种形态的残留侧边 JSON
+        vec![
+            scanner::sidecar_path_for(abs, true),
+            scanner::sidecar_path_for(abs, false),
+        ]
+    }
+}
+
+fn remove_item_covers(paths: &AppPaths, item: &Item) {
+    let candidates = [
+        paths.covers_dir.join(format!("{}.webp", item.id)),
+        paths.covers_raw_dir.join(format!("{}.webp", item.id)),
+    ];
+    for p in candidates {
+        if p.is_file() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    if let Some(rel) = item.cover_rel.as_deref() {
+        let p = paths.covers_dir.join(rel);
+        if p.is_file() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+fn recycle_comic_target(abs: &Path) -> Result<(usize, usize), String> {
+    let existed = abs.exists();
+    let is_file = abs.is_file();
+    let mut recycled_files = 0usize;
+    let mut recycled_sidecars = 0usize;
+
+    if existed {
+        recycle_bin::move_to_recycle_bin(abs)?;
+        recycled_files += 1;
+    }
+
+    for sidecar in collect_sidecar_candidates(abs, existed, is_file) {
+        if sidecar.exists() {
+            recycle_bin::move_to_recycle_bin(&sidecar)?;
+            recycled_sidecars += 1;
+        }
+    }
+
+    Ok((recycled_files, recycled_sidecars))
+}
+
+#[tauri::command]
+pub fn delete_comic_item(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<DeleteComicResult, String> {
+    let (item, targets) = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        let item = db::get_item(&conn, &state.paths, &item_id)?;
+        if item.media_type != "comic" {
+            return Err("目前仅支持在软件内删除漫画资源".to_string());
+        }
+        let targets = if item.is_collection {
+            db::get_collection_volumes(&conn, &state.paths, &item.id)?
+        } else {
+            vec![item.clone()]
+        };
+        (item, targets)
+    };
+
+    if let Ok(mut cache) = state.comic_cache.lock() {
+        cache.entries.remove(&item.id);
+        for t in &targets {
+            cache.entries.remove(&t.id);
+        }
+    }
+
+    // 先把硬盘文件及对应隐藏 .json 移入回收站，成功后再清理数据库与封面缓存
+    let mut recycled_files = 0usize;
+    let mut recycled_sidecars = 0usize;
+    for t in &targets {
+        if let Ok(abs) = resolve_item_abs(&state.paths, t) {
+            let (rf, rs) = recycle_comic_target(&abs)?;
+            recycled_files += rf;
+            recycled_sidecars += rs;
+        }
+    }
+
+    let mut deleted_ids = Vec::new();
+    {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("开启删除事务失败: {e}"))?;
+        if item.is_collection {
+            for t in &targets {
+                tx.execute("DELETE FROM items WHERE id = ?1", rusqlite::params![t.id])
+                    .map_err(|e| format!("删除分卷记录失败: {e}"))?;
+                deleted_ids.push(t.id.clone());
+            }
+        }
+        tx.execute("DELETE FROM items WHERE id = ?1", rusqlite::params![item.id])
+            .map_err(|e| format!("删除漫画记录失败: {e}"))?;
+        deleted_ids.push(item.id.clone());
+        tx.commit().map_err(|e| format!("提交删除事务失败: {e}"))?;
+    }
+
+    for t in &targets {
+        remove_item_covers(&state.paths, t);
+    }
+    remove_item_covers(&state.paths, &item);
+
+    Ok(DeleteComicResult {
+        deleted_ids,
+        recycled_files,
+        recycled_sidecars,
+        updated_collection: None,
+        collection_dissolved: false,
+    })
+}
+
+#[tauri::command]
+pub fn delete_comic_volume(
+    state: State<'_, AppState>,
+    collection_id: String,
+    child_id: String,
+) -> Result<DeleteComicResult, String> {
+    let (child, was_first) = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        let col = db::get_item(&conn, &state.paths, &collection_id)?;
+        if col.media_type != "comic" || !col.is_collection {
+            return Err("目标条目不是漫画合集".to_string());
+        }
+        let vols = db::get_collection_volumes(&conn, &state.paths, &collection_id)?;
+        let pos = vols
+            .iter()
+            .position(|v| v.id == child_id)
+            .ok_or_else(|| "该分卷不属于此合集".to_string())?;
+        let child = vols[pos].clone();
+        if child.media_type != "comic" {
+            return Err("目前仅支持删除漫画分卷".to_string());
+        }
+        (child, pos == 0)
+    };
+
+    if let Ok(mut cache) = state.comic_cache.lock() {
+        cache.entries.remove(&collection_id);
+        cache.entries.remove(&child.id);
+    }
+
+    let (recycled_files, recycled_sidecars) = match resolve_item_abs(&state.paths, &child) {
+        Ok(abs) => recycle_comic_target(&abs)?,
+        Err(_) => (0, 0),
+    };
+
+    let (updated_collection, collection_dissolved) = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        let col_opt =
+            db::remove_volume_from_collection(&conn, &state.paths, &collection_id, &child.id)?;
+        conn.execute("DELETE FROM items WHERE id = ?1", rusqlite::params![child.id])
+            .map_err(|e| format!("删除分卷记录失败: {e}"))?;
+        let dissolved = col_opt.is_none();
+        let updated = if let Some(col) = col_opt {
+            if was_first {
+                let _ =
+                    refresh_comic_cover_from_first_volume(&conn, &state.paths, &collection_id, false);
+                db::get_item(&conn, &state.paths, &collection_id).ok()
+            } else {
+                Some(col)
+            }
+        } else {
+            None
+        };
+        (updated, dissolved)
+    };
+
+    remove_item_covers(&state.paths, &child);
+
+    let mut deleted_ids = vec![child.id];
+    if collection_dissolved {
+        deleted_ids.push(collection_id);
+    }
+
+    Ok(DeleteComicResult {
+        deleted_ids,
+        recycled_files,
+        recycled_sidecars,
+        updated_collection,
+        collection_dissolved,
+    })
 }
 
 #[tauri::command]
@@ -1843,5 +2128,39 @@ mod tests {
         let bmp_cover_out = paths.covers_dir.join("g-1-bmp.webp");
         scanner::save_cover_bytes(bmp_bytes.get_ref(), &bmp_cover_out).unwrap();
         assert!(bmp_cover_out.exists());
+    }
+
+    #[test]
+    fn test_collect_sidecar_candidates() {
+        let zip_path = Path::new(r"F:\漫画\test.zip");
+        let file_sc = collect_sidecar_candidates(zip_path, true, true);
+        assert_eq!(
+            file_sc,
+            vec![PathBuf::from(r"F:\漫画\.driveshelf-test.zip.json")]
+        );
+
+        let dir_path = Path::new(r"F:\漫画\TestFolder");
+        assert!(collect_sidecar_candidates(dir_path, true, false).is_empty());
+
+        let missing_sc = collect_sidecar_candidates(zip_path, false, false);
+        assert_eq!(missing_sc.len(), 2);
+        assert_eq!(
+            missing_sc[0],
+            PathBuf::from(r"F:\漫画\.driveshelf-test.zip.json")
+        );
+        assert_eq!(missing_sc[1], PathBuf::from(r"F:\漫画\test.zip\.driveshelf.json"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_recycle_bin_path_encoding() {
+        let p = Path::new(r"\\?\F:\漫画\[作者] 测试.zip");
+        let normalized = recycle_bin::normalize_for_shell(p);
+        assert_eq!(normalized, PathBuf::from(r"F:\漫画\[作者] 测试.zip"));
+        let wide = recycle_bin::encode_double_null_utf16(p);
+        assert!(wide.len() >= 2);
+        assert_eq!(wide[wide.len() - 1], 0);
+        assert_eq!(wide[wide.len() - 2], 0);
+        assert_ne!(wide[wide.len() - 3], 0);
     }
 }

@@ -203,6 +203,15 @@ pub struct ComicVolumeGroupApplyEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteComicResult {
+    pub deleted_ids: Vec<String>,
+    pub recycled_files: usize,
+    pub recycled_sidecars: usize,
+    pub updated_collection: Option<Item>,
+    pub collection_dissolved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SidecarMeta {
     pub id: String,
     pub media_type: String,

@@ -148,6 +148,14 @@ export interface ComicVolumeGroupApplyEntry {
   author_tag: string | null
 }
 
+export interface DeleteComicResult {
+  deleted_ids: string[]
+  recycled_files: number
+  recycled_sidecars: number
+  updated_collection: Item | null
+  collection_dissolved: boolean
+}
+
 export type ComicTabGroupColor = 'sky' | 'amber' | 'emerald' | 'violet' | 'rose'
 
 export interface ComicTabGroup {
