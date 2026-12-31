@@ -172,6 +172,7 @@ export interface AppConfig {
   ffmpeg_path: string
   tmdb_api_key: string
   write_sidecar: boolean
+  close_to_tray: boolean
 }
 
 export interface EnvironmentInfo {

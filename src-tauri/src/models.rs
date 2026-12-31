@@ -230,6 +230,8 @@ pub struct AppConfig {
     pub ffmpeg_path: String,
     pub tmdb_api_key: String,
     pub write_sidecar: bool,
+    #[serde(default)]
+    pub close_to_tray: bool,
 }
 
 impl Default for AppConfig {
@@ -241,6 +243,7 @@ impl Default for AppConfig {
             ffmpeg_path: String::new(),
             tmdb_api_key: String::new(),
             write_sidecar: true,
+            close_to_tray: false,
         }
     }
 }

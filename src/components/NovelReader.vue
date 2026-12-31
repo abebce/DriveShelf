@@ -25,7 +25,7 @@ import type {
   NovelProgress,
   NovelSearchHit,
 } from '../types'
-import { applyDialogueHighlight, computeNovelPercent } from '../utils/reader'
+import { applyDialogueHighlight } from '../utils/reader'
 
 type ReaderThemeId = 'paper' | 'sepia' | 'green' | 'dark' | 'oled'
 type ReaderFontId = 'sans' | 'serif' | 'kaiti' | 'mono'
@@ -219,7 +219,11 @@ const pagedViewportEl = ref<HTMLElement | null>(null)
 const pagedTrackEl = ref<HTMLElement | null>(null)
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
+let scrubLoadTimer: ReturnType<typeof setTimeout> | null = null
 let resizeObserver: ResizeObserver | null = null
+
+const isScrubbing = ref(false)
+const scrubRatio = ref(0)
 
 const activeTheme = computed(() => THEMES[prefs.value.theme])
 const activeFont = computed(() => FONTS[prefs.value.font])
@@ -227,15 +231,141 @@ const isPdf = computed(() => props.manifest.format === 'pdf')
 const totalChapters = computed(() => props.manifest.chapters.length)
 const currentChapterMeta = computed(() => props.manifest.chapters[currentChapterIndex.value] ?? null)
 
+const CHARS_PER_BOOK_PAGE = 400
+
+const chapterOffsets = computed(() => {
+  const starts: number[] = []
+  let acc = 0
+  for (const ch of props.manifest.chapters) {
+    starts.push(acc)
+    acc += Math.max(1, ch.char_count || 1)
+  }
+  return { starts, total: Math.max(1, acc) }
+})
+
+const totalEstimatedPages = computed(() => {
+  const raw = props.manifest.total_chars > 0 ? props.manifest.total_chars : chapterOffsets.value.total
+  return Math.max(1, Math.ceil(raw / CHARS_PER_BOOK_PAGE))
+})
+
+function stateToGlobalRatio(chIdx: number, localRatio: number): number {
+  const { starts, total } = chapterOffsets.value
+  if (starts.length === 0) return 0
+  const clampedIdx = Math.max(0, Math.min(chIdx, starts.length - 1))
+  const chLen = Math.max(1, props.manifest.chapters[clampedIdx]?.char_count || 1)
+  const clampedLocal = Math.max(0, Math.min(1, Number.isFinite(localRatio) ? localRatio : 0))
+  return Math.max(0, Math.min(1, (starts[clampedIdx] + chLen * clampedLocal) / total))
+}
+
+function globalRatioToState(ratio: number): { chapter: number; localRatio: number } {
+  const { starts, total } = chapterOffsets.value
+  if (starts.length === 0) return { chapter: 0, localRatio: 0 }
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0))
+  const targetChar = clamped * total
+  let idx = 0
+  for (let i = 0; i < starts.length; i++) {
+    if (starts[i] <= targetChar) idx = i
+    else break
+  }
+  const chLen = Math.max(1, props.manifest.chapters[idx]?.char_count || 1)
+  const localRatio = Math.max(0, Math.min(1, (targetChar - starts[idx]) / chLen))
+  return { chapter: idx, localRatio }
+}
+
+const currentLocalRatio = computed(() =>
+  prefs.value.readMode === 'scroll'
+    ? scrollRatio.value
+    : pagedTotal.value <= 1
+      ? 0
+      : pagedIndex.value / Math.max(1, pagedTotal.value - 1),
+)
+
+const currentGlobalRatio = computed(() =>
+  stateToGlobalRatio(currentChapterIndex.value, currentLocalRatio.value),
+)
+
+const displayGlobalRatio = computed(() =>
+  isScrubbing.value ? scrubRatio.value : currentGlobalRatio.value,
+)
+
+const sliderValue = computed(() => Math.round(displayGlobalRatio.value * 1000))
+
+const estimatedCurrentPage = computed(() =>
+  Math.max(1, Math.min(totalEstimatedPages.value, Math.round(displayGlobalRatio.value * (totalEstimatedPages.value - 1)) + 1)),
+)
+
+const scrubPreviewInfo = computed(() => {
+  const target = globalRatioToState(scrubRatio.value)
+  const ch = props.manifest.chapters[target.chapter]
+  return {
+    page: Math.max(1, Math.min(totalEstimatedPages.value, Math.round(scrubRatio.value * (totalEstimatedPages.value - 1)) + 1)),
+    chapterNum: target.chapter + 1,
+    chapterTitle: ch?.title ?? `第 ${target.chapter + 1} 章`,
+    percent: (scrubRatio.value * 100).toFixed(1),
+  }
+})
+
+function applyLocalRatioImmediately(localRatio: number) {
+  const clamped = Math.max(0, Math.min(1, localRatio))
+  if (prefs.value.readMode === 'scroll') {
+    const el = scrollViewportEl.value
+    if (!el) return
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+    el.scrollTop = Math.round(maxScroll * clamped)
+    scrollRatio.value = clamped
+  } else {
+    const targetPage =
+      pagedTotal.value <= 1
+        ? 0
+        : Math.max(0, Math.min(pagedTotal.value - 1, Math.round((pagedTotal.value - 1) * clamped)))
+    pagedIndex.value = targetPage
+    scrollRatio.value = pagedTotal.value <= 1 ? 0 : targetPage / Math.max(1, pagedTotal.value - 1)
+  }
+}
+
+function onProgressInput(raw: string) {
+  const val = Number(raw)
+  if (!Number.isFinite(val)) return
+  const ratio = Math.max(0, Math.min(1, val / 1000))
+  isScrubbing.value = true
+  scrubRatio.value = ratio
+
+  const target = globalRatioToState(ratio)
+  if (target.chapter === currentChapterIndex.value && !loadingChapter.value) {
+    if (scrubLoadTimer) {
+      clearTimeout(scrubLoadTimer)
+      scrubLoadTimer = null
+    }
+    applyLocalRatioImmediately(target.localRatio)
+  } else {
+    if (scrubLoadTimer) clearTimeout(scrubLoadTimer)
+    scrubLoadTimer = setTimeout(() => {
+      scrubLoadTimer = null
+      loadChapter(target.chapter, { restoreRatio: target.localRatio })
+    }, 120)
+  }
+}
+
+function onProgressChange(raw: string) {
+  const val = Number(raw)
+  if (scrubLoadTimer) {
+    clearTimeout(scrubLoadTimer)
+    scrubLoadTimer = null
+  }
+  const ratio = Number.isFinite(val) ? Math.max(0, Math.min(1, val / 1000)) : scrubRatio.value
+  const target = globalRatioToState(ratio)
+  isScrubbing.value = false
+  if (target.chapter === currentChapterIndex.value && !loadingChapter.value) {
+    applyLocalRatioImmediately(target.localRatio)
+    flushProgress()
+  } else {
+    loadChapter(target.chapter, { restoreRatio: target.localRatio, recordJumpBack: true })
+  }
+}
+
 const overallPercent = computed(() => {
   if (isPdf.value || totalChapters.value === 0) return 0
-  const ratio =
-    prefs.value.readMode === 'scroll'
-      ? scrollRatio.value
-      : pagedTotal.value <= 1
-        ? 1
-        : pagedIndex.value / Math.max(1, pagedTotal.value - 1)
-  return computeNovelPercent(currentChapterIndex.value, totalChapters.value, ratio)
+  return Math.min(100, Math.round(displayGlobalRatio.value * 100))
 })
 
 const renderedHtml = computed(() => {
@@ -652,6 +782,7 @@ watch(pagedViewportEl, (el) => {
 
 onBeforeUnmount(() => {
   if (saveTimer) clearTimeout(saveTimer)
+  if (scrubLoadTimer) clearTimeout(scrubLoadTimer)
   flushProgress()
   window.removeEventListener('keydown', onKeyDown)
   document.removeEventListener('fullscreenchange', onFullscreenChange)
@@ -1256,14 +1387,37 @@ onBeforeUnmount(() => {
         <ChevronLeft class="w-4 h-4" />
       </button>
 
-      <input
-        type="range"
-        min="0"
-        :max="Math.max(0, totalChapters - 1)"
-        :value="currentChapterIndex"
-        class="flex-1 h-1 accent-sky-500 cursor-pointer"
-        @change="loadChapter(Number(($event.target as HTMLInputElement).value), { recordJumpBack: true })"
-      />
+      <div class="relative flex-1 flex items-center min-w-0">
+        <!-- Real-time Scrubbing Preview Tooltip -->
+        <div
+          v-if="isScrubbing"
+          class="absolute bottom-full mb-2.5 px-2.5 py-1 rounded-lg border shadow-xl text-[11px] font-medium whitespace-nowrap pointer-events-none z-30 -translate-x-1/2"
+          :style="{
+            left: `${Math.min(92, Math.max(8, scrubRatio * 100))}%`,
+            backgroundColor: activeTheme.surface,
+            borderColor: activeTheme.border,
+            color: activeTheme.text,
+          }"
+        >
+          <span>第 {{ scrubPreviewInfo.page }} / {{ totalEstimatedPages }} 页</span>
+          <span class="mx-1 opacity-40">·</span>
+          <span>{{ scrubPreviewInfo.chapterTitle }}</span>
+          <span class="mx-1 opacity-40">·</span>
+          <span class="font-mono" :style="{ color: activeTheme.accent }">{{ scrubPreviewInfo.percent }}%</span>
+        </div>
+
+        <input
+          type="range"
+          min="0"
+          max="1000"
+          step="1"
+          :value="sliderValue"
+          class="w-full h-1.5 accent-sky-500 cursor-pointer"
+          title="拖动实时跳转整本书任意位置（按页数）"
+          @input="onProgressInput(($event.target as HTMLInputElement).value)"
+          @change="onProgressChange(($event.target as HTMLInputElement).value)"
+        />
+      </div>
 
       <button
         type="button"
@@ -1276,7 +1430,8 @@ onBeforeUnmount(() => {
       </button>
 
       <div class="hidden sm:flex items-center gap-2 font-mono text-[11px] shrink-0" :style="{ color: activeTheme.muted }">
-        <span v-if="prefs.readMode !== 'scroll'">第 {{ pagedIndex + 1 }}/{{ pagedTotal }} 页 ·</span>
+        <span>第 {{ estimatedCurrentPage }}/{{ totalEstimatedPages }} 页</span>
+        <span>·</span>
         <span>{{ currentChapterIndex + 1 }}/{{ totalChapters }} 章</span>
         <span>·</span>
         <span>{{ overallPercent }}%</span>

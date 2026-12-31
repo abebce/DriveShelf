@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{Emitter, Manager, State};
+use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 const PLAYTIME_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const PLAYTIME_LAUNCH_GRACE: Duration = Duration::from_secs(15);
@@ -1762,6 +1762,34 @@ pub fn open_external_file(state: State<'_, AppState>, abs_path: String) -> Resul
             .spawn()
             .map_err(|e| format!("外部打开失败: {e}"))?;
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_comic_window(
+    app: tauri::AppHandle,
+    item_id: String,
+    title: String,
+) -> Result<(), String> {
+    let safe_id: String = item_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let label = format!("comic-popout-{safe_id}");
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let url = format!("index.html?comicPopout={safe_id}");
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+        .title(format!("{title} - DriveShelf"))
+        .inner_size(1200.0, 840.0)
+        .min_inner_size(640.0, 480.0)
+        .center()
+        .build()
+        .map_err(|e| format!("打开独立阅读窗口失败: {e}"))?;
     Ok(())
 }
 

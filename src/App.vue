@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import {
   BookOpen,
@@ -80,6 +81,7 @@ function loadLandscapeColumns(): 4 | 5 {
 }
 
 const store = useLibraryStore()
+const popoutComicId = new URLSearchParams(window.location.search).get('comicPopout')
 const landscapeColumns = ref<4 | 5>(loadLandscapeColumns())
 
 function setLandscapeColumns(cols: 4 | 5) {
@@ -196,8 +198,20 @@ function applyTheme(dark: boolean) {
 onMounted(() => {
   const saved = localStorage.getItem('driveshelf_theme')
   applyTheme(saved !== 'light')
+  if (popoutComicId) {
+    store.openComicById(popoutComicId)
+    return
+  }
   store.init()
 })
+
+function closePopoutWindow() {
+  try {
+    getCurrentWindow().close()
+  } catch {
+    window.close()
+  }
+}
 
 watch(
   () => [
@@ -229,6 +243,9 @@ function clearSearch() {
 
 function selectNav(key: MediaType) {
   store.switchNav(key)
+  if (key !== 'game' && batchTagNs.value === 'series') {
+    batchTagNs.value = 'tag'
+  }
 }
 
 const showRatingMenu = ref(false)
@@ -287,6 +304,16 @@ function resetQuickFilters() {
   store.reviewFilter = 'all'
   store.untaggedOnly = false
   closeFilterMenus()
+}
+
+function handleComicCoverClick(item: Item) {
+  const selectedText = window.getSelection()?.toString().trim()
+  if (selectedText) return
+  if (store.batchMode) {
+    store.toggleBatchSelect(item.id)
+    return
+  }
+  store.openItem(item)
 }
 
 function handleCardClick(item: Item) {
@@ -502,7 +529,33 @@ function isGameCleared(item: Item): boolean {
 </script>
 
 <template>
-  <div class="h-screen w-screen flex bg-ds-canvas text-ds-primary">
+  <div v-if="popoutComicId" class="h-screen w-screen bg-[#0d0e11] text-[#edeff3]">
+    <ComicReader
+      v-if="store.comicTabs.length > 0"
+      :tabs="store.comicTabs"
+      :groups="store.comicTabGroups"
+      :active-tab-id="store.activeComicTabId"
+      :minimized="false"
+      :is-popout="true"
+      @switch-tab="store.switchComicTab"
+      @close-tab="closePopoutWindow"
+      @close-other-tabs="store.closeOtherComicTabs"
+      @minimize="closePopoutWindow"
+      @close-all="closePopoutWindow"
+      @reorder-tabs="store.reorderComicTabs"
+      @create-group="store.createComicTabGroup"
+      @assign-group="store.assignTabToGroup"
+      @update-group="store.updateComicTabGroup"
+      @toggle-group-collapse="store.toggleComicTabGroupCollapse"
+      @ungroup="store.ungroupComicTabGroup"
+      @close-group="store.closeComicTabGroup"
+      @save-progress="(itemId, p) => store.saveItemProgress(itemId, p)"
+    />
+    <div v-else class="h-full flex items-center justify-center text-sm text-[#989fab]">
+      正在加载漫画…
+    </div>
+  </div>
+  <div v-else class="h-screen w-screen flex bg-ds-canvas text-ds-primary">
     <!-- Shared SVG Distress Filter for Classic Cleared Stamp -->
     <svg width="0" height="0" class="fixed pointer-events-none" aria-hidden="true">
       <defs>
@@ -575,6 +628,7 @@ function isGameCleared(item: Item): boolean {
             :grouped-tags="store.groupedTags"
             :all-tags="store.tags"
             :selected-filters="store.selectedTagFilters"
+            :media-type="store.activeNav === 'settings' ? undefined : store.activeNav"
             @toggle-filter="store.toggleTagFilter"
             @create-tag="store.createTag"
             @rename-tag="store.renameTag"
@@ -1169,6 +1223,8 @@ function isGameCleared(item: Item): boolean {
                   <div
                     class="w-full relative overflow-hidden bg-ds-inset"
                     :class="coverAspectClass(item.media_type)"
+                    :title="item.media_type === 'comic' && !store.batchMode ? '点击封面直接阅读 · 点击下方文字查看详情' : undefined"
+                    @click="item.media_type === 'comic' ? ($event.stopPropagation(), handleComicCoverClick(item)) : undefined"
                   >
                     <template v-if="item.cover_abs && !brokenCoverIds.has(item.id)">
                       <!-- Soft blurred ambient fill mounted ONLY after load confirms mismatched aspect ratio -->
@@ -1243,6 +1299,17 @@ function isGameCleared(item: Item): boolean {
                       <BookOpen class="w-2.5 h-2.5" />
                       阅读中
                     </span>
+
+                    <!-- Comic Cover Click-to-Read Hover Hint -->
+                    <div
+                      v-if="item.media_type === 'comic' && !store.batchMode"
+                      class="absolute inset-0 z-[2] flex items-center justify-center bg-black/0 group-hover:bg-black/25 opacity-0 group-hover:opacity-100 transition pointer-events-none"
+                    >
+                      <span class="px-2.5 py-1 rounded-full bg-black/75 text-white text-[11px] font-medium backdrop-blur-sm inline-flex items-center gap-1 shadow-md">
+                        <BookOpen class="w-3 h-3 text-sky-300" />
+                        点击阅读
+                      </span>
+                    </div>
 
                     <!-- Novel Format Badge (TXT / EPUB / MD / PDF) -->
                     <span
@@ -1351,7 +1418,7 @@ function isGameCleared(item: Item): boolean {
                   class="px-2 py-1.5 rounded-lg border border-ds-subtle bg-ds-inset text-xs text-ds-primary focus:outline-none focus:border-ds-accent"
                 >
                   <option value="circle">社团/作者</option>
-                  <option value="series">系列</option>
+                  <option v-if="store.activeNav === 'game'" value="series">系列</option>
                   <option value="tag">标签</option>
                 </select>
 
@@ -1595,6 +1662,7 @@ function isGameCleared(item: Item): boolean {
       @toggle-group-collapse="store.toggleComicTabGroupCollapse"
       @ungroup="store.ungroupComicTabGroup"
       @close-group="store.closeComicTabGroup"
+      @popout-tab="store.popoutComicTab"
       @save-progress="(itemId, p) => store.saveItemProgress(itemId, p)"
     />
 

@@ -296,6 +296,11 @@ async function handleAddLib() {
           <span>写入隐藏锚点侧边文件（<code>.driveshelf.json</code>），手动改名或移动文件夹后可自动找回记录</span>
         </label>
 
+        <label class="flex items-center gap-2 cursor-pointer text-xs text-ds-secondary">
+          <input v-model="form.close_to_tray" type="checkbox" class="rounded accent-[var(--accent)]" />
+          <span>点击关闭按钮时最小化到系统托盘（可左键点击托盘图标恢复，或右键退出）</span>
+        </label>
+
         <div class="pt-2">
           <button
             type="button"

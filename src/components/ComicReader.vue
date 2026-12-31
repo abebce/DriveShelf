@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   ChevronDown,
   ChevronRight,
+  Columns2,
+  ExternalLink,
   FolderPlus,
   Library,
   Plus,
@@ -20,6 +22,7 @@ const props = defineProps<{
   groups: ComicTabGroup[]
   activeTabId: string | null
   minimized: boolean
+  isPopout?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -35,10 +38,98 @@ const emit = defineEmits<{
   toggleGroupCollapse: [groupId: string]
   ungroup: [groupId: string]
   closeGroup: [groupId: string]
+  popoutTab: [tabId: string]
   saveProgress: [itemId: string, progress: ComicProgress]
 }>()
 
 const segments = computed(() => buildTabStripSegments(props.tabs, props.groups))
+
+// Split view state (browser-like side-by-side reading)
+const splitTabId = ref<string | null>(null)
+const splitRatio = ref<number>(50)
+const focusedPane = ref<'left' | 'right'>('left')
+const draggingDivider = ref(false)
+const readerAreaEl = ref<HTMLElement | null>(null)
+
+const isSplitActive = computed(
+  () =>
+    splitTabId.value !== null &&
+    splitTabId.value !== props.activeTabId &&
+    props.tabs.some((t) => t.id === splitTabId.value),
+)
+
+watch(
+  () => [props.tabs.map((t) => t.id).join(','), props.activeTabId],
+  () => {
+    if (splitTabId.value && !props.tabs.some((t) => t.id === splitTabId.value)) {
+      splitTabId.value = null
+      focusedPane.value = 'left'
+    } else if (splitTabId.value && splitTabId.value === props.activeTabId) {
+      const other = props.tabs.find((t) => t.id !== props.activeTabId)
+      splitTabId.value = other ? other.id : null
+      if (!splitTabId.value) focusedPane.value = 'left'
+    }
+  },
+)
+
+function openInSplit(tabId: string) {
+  if (props.tabs.length < 2) return
+  if (tabId === props.activeTabId) {
+    const other = props.tabs.find((t) => t.id !== tabId)
+    if (!other) return
+    splitTabId.value = other.id
+  } else {
+    splitTabId.value = tabId
+  }
+  focusedPane.value = 'right'
+  closeMenus()
+}
+
+function toggleSplitView() {
+  if (isSplitActive.value) {
+    splitTabId.value = null
+    focusedPane.value = 'left'
+    return
+  }
+  const other = props.tabs.find((t) => t.id !== props.activeTabId)
+  if (other) {
+    splitTabId.value = other.id
+    focusedPane.value = 'right'
+  }
+}
+
+function closeSplitView() {
+  splitTabId.value = null
+  focusedPane.value = 'left'
+}
+
+const rightSplitTab = computed(() =>
+  isSplitActive.value ? props.tabs.find((t) => t.id === splitTabId.value) ?? null : null,
+)
+
+function startDividerDrag(e: PointerEvent) {
+  if (e.button !== 0 || !readerAreaEl.value) return
+  e.preventDefault()
+  draggingDivider.value = true
+  window.addEventListener('pointermove', onDividerMove)
+  window.addEventListener('pointerup', stopDividerDrag)
+  window.addEventListener('pointercancel', stopDividerDrag)
+}
+
+function onDividerMove(e: PointerEvent) {
+  if (!readerAreaEl.value) return
+  const rect = readerAreaEl.value.getBoundingClientRect()
+  if (rect.width <= 0) return
+  const pct = ((e.clientX - rect.left) / rect.width) * 100
+  splitRatio.value = Math.max(25, Math.min(75, Math.round(pct * 10) / 10))
+}
+
+function stopDividerDrag() {
+  draggingDivider.value = false
+  window.removeEventListener('pointermove', onDividerMove)
+  window.removeEventListener('pointerup', stopDividerDrag)
+  window.removeEventListener('pointercancel', stopDividerDrag)
+}
 
 // Tab context menu state
 const tabMenu = ref<{ tabId: string; x: number; y: number } | null>(null)
@@ -85,18 +176,30 @@ function commitGroupName() {
   emit('updateGroup', groupMenuTarget.value.id, { name: groupNameDraft.value })
 }
 
-// Pointer drag-to-reorder across tabs
+// Pointer drag-to-reorder across tabs + drag-to-split on right viewport
 const dragTabId = ref<string | null>(null)
 const dropTabId = ref<string | null>(null)
+const dropPosition = ref<'before' | 'after'>('before')
+const dropOverSplitZone = ref(false)
+const dragPointerX = ref(0)
+const dragPointerY = ref(0)
 let dragStartX = 0
+let dragStartY = 0
 let dragActivated = false
 let dragJustFinished = false
 let pendingTabId: string | null = null
+
+const dragTabTitle = computed(
+  () => props.tabs.find((t) => t.id === dragTabId.value)?.manifest.title ?? '',
+)
 
 function startTabDrag(tabId: string, e: PointerEvent) {
   if (e.button !== 0) return
   pendingTabId = tabId
   dragStartX = e.clientX
+  dragStartY = e.clientY
+  dragPointerX.value = e.clientX
+  dragPointerY.value = e.clientY
   dragActivated = false
   window.addEventListener('pointermove', onTabPointerMove)
   window.addEventListener('pointerup', onTabPointerUp)
@@ -106,14 +209,29 @@ function startTabDrag(tabId: string, e: PointerEvent) {
 function onTabPointerMove(e: PointerEvent) {
   if (!pendingTabId) return
   if (!dragActivated) {
-    if (Math.abs(e.clientX - dragStartX) < 5) return
+    if (Math.abs(e.clientX - dragStartX) < 5 && Math.abs(e.clientY - dragStartY) < 5) return
     dragActivated = true
     dragTabId.value = pendingTabId
     closeMenus()
   }
+  dragPointerX.value = e.clientX
+  dragPointerY.value = e.clientY
+
+  // Check right split drop zone when dragging down into reading area
+  if (props.tabs.length >= 2 && e.clientY > 48 && e.clientX > window.innerWidth * 0.5) {
+    dropOverSplitZone.value = true
+    dropTabId.value = null
+    return
+  }
+  dropOverSplitZone.value = false
+
   const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-comic-tab-id]') as HTMLElement | null
   if (el?.dataset.comicTabId) {
+    const rect = el.getBoundingClientRect()
     dropTabId.value = el.dataset.comicTabId
+    dropPosition.value = e.clientX < rect.left + rect.width / 2 ? 'before' : 'after'
+  } else {
+    dropTabId.value = null
   }
 }
 
@@ -122,32 +240,48 @@ function onTabPointerUp() {
   window.removeEventListener('pointerup', onTabPointerUp)
   window.removeEventListener('pointercancel', onTabPointerUp)
 
-  if (dragActivated && dragTabId.value && dropTabId.value && dragTabId.value !== dropTabId.value) {
-    const fromIdx = props.tabs.findIndex((t) => t.id === dragTabId.value)
-    const toIdx = props.tabs.findIndex((t) => t.id === dropTabId.value)
-    if (fromIdx >= 0 && toIdx >= 0) {
-      const targetTab = props.tabs[toIdx]
-      const reordered = reorderWithinList(props.tabs, fromIdx, toIdx)
-      emit('reorderTabs', reordered.map((t) => t.id))
-      // 拖到某个分组的标签上时，自动加入该组合
-      if (targetTab && targetTab.groupId !== props.tabs[fromIdx].groupId) {
-        emit('assignGroup', dragTabId.value, targetTab.groupId)
+  if (dragActivated && dragTabId.value) {
+    if (dropOverSplitZone.value) {
+      openInSplit(dragTabId.value)
+      dragJustFinished = true
+      window.setTimeout(() => {
+        dragJustFinished = false
+      }, 100)
+    } else if (dropTabId.value && dragTabId.value !== dropTabId.value) {
+      const fromIdx = props.tabs.findIndex((t) => t.id === dragTabId.value)
+      const rawToIdx = props.tabs.findIndex((t) => t.id === dropTabId.value)
+      if (fromIdx >= 0 && rawToIdx >= 0) {
+        const targetTab = props.tabs[rawToIdx]
+        let toIdx = dropPosition.value === 'after' ? rawToIdx + 1 : rawToIdx
+        if (fromIdx < toIdx) toIdx -= 1
+        const reordered = reorderWithinList(props.tabs, fromIdx, toIdx)
+        emit('reorderTabs', reordered.map((t) => t.id))
+        // 拖到某个分组的标签上时，自动加入该组合
+        if (targetTab && targetTab.groupId !== props.tabs[fromIdx].groupId) {
+          emit('assignGroup', dragTabId.value, targetTab.groupId)
+        }
       }
+      dragJustFinished = true
+      window.setTimeout(() => {
+        dragJustFinished = false
+      }, 100)
     }
-    dragJustFinished = true
-    window.setTimeout(() => {
-      dragJustFinished = false
-    }, 100)
   }
 
   pendingTabId = null
   dragTabId.value = null
   dropTabId.value = null
+  dropOverSplitZone.value = false
   dragActivated = false
 }
 
 function handleTabClick(tabId: string) {
   if (dragJustFinished) return
+  if (isSplitActive.value && tabId === splitTabId.value) {
+    focusedPane.value = 'right'
+    return
+  }
+  focusedPane.value = 'left'
   emit('switchTab', tabId)
 }
 
@@ -155,6 +289,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointermove', onTabPointerMove)
   window.removeEventListener('pointerup', onTabPointerUp)
   window.removeEventListener('pointercancel', onTabPointerUp)
+  stopDividerDrag()
 })
 </script>
 
@@ -198,14 +333,22 @@ onBeforeUnmount(() => {
                   tab.id === activeTabId
                     ? 'bg-[#14161a] text-white'
                     : 'bg-white/[0.04] text-[#a7b0be] hover:bg-white/[0.08] hover:text-white',
-                  dragTabId === tab.id ? 'opacity-40' : '',
-                  dropTabId === tab.id && dragTabId && dragTabId !== tab.id ? 'ring-1 ring-[#4c8bf5]' : '',
+                  dragTabId === tab.id ? 'opacity-35 scale-[0.98]' : '',
+                  dropTabId === tab.id && dragTabId && dragTabId !== tab.id ? 'bg-sky-500/15' : '',
                 ]"
-                :title="`${tab.manifest.title}（右键分组 · 拖动排序）`"
+                :title="`${tab.manifest.title}（右键分组/分屏/弹出 · 拖动排序或拖至右侧分屏）`"
                 @pointerdown="startTabDrag(tab.id, $event)"
                 @click="handleTabClick(tab.id)"
                 @contextmenu="openTabMenu(tab.id, $event)"
               >
+                <div
+                  v-if="dropTabId === tab.id && dragTabId && dragTabId !== tab.id && dropPosition === 'before'"
+                  class="absolute left-0 top-1 bottom-1 w-0.5 rounded-full bg-sky-400 pointer-events-none"
+                />
+                <div
+                  v-if="dropTabId === tab.id && dragTabId && dragTabId !== tab.id && dropPosition === 'after'"
+                  class="absolute right-0 top-1 bottom-1 w-0.5 rounded-full bg-sky-400 pointer-events-none"
+                />
                 <span class="text-[11px] truncate flex-1">{{ tab.manifest.title }}</span>
                 <button
                   type="button"
@@ -229,14 +372,22 @@ onBeforeUnmount(() => {
               seg.tab.id === activeTabId
                 ? 'bg-[#14161a] border-white/[0.12] text-white'
                 : 'bg-transparent border-transparent text-[#a7b0be] hover:bg-white/[0.06] hover:text-white',
-              dragTabId === seg.tab.id ? 'opacity-40' : '',
-              dropTabId === seg.tab.id && dragTabId && dragTabId !== seg.tab.id ? 'ring-1 ring-[#4c8bf5]' : '',
+              dragTabId === seg.tab.id ? 'opacity-35 scale-[0.98]' : '',
+              dropTabId === seg.tab.id && dragTabId && dragTabId !== seg.tab.id ? 'bg-sky-500/15' : '',
             ]"
-            :title="`${seg.tab.manifest.title}（右键加入组合 · 拖动排序）`"
+            :title="`${seg.tab.manifest.title}（右键分组/分屏/弹出 · 拖动排序或拖至右侧分屏）`"
             @pointerdown="startTabDrag(seg.tab.id, $event)"
             @click="handleTabClick(seg.tab.id)"
             @contextmenu="openTabMenu(seg.tab.id, $event)"
           >
+            <div
+              v-if="dropTabId === seg.tab.id && dragTabId && dragTabId !== seg.tab.id && dropPosition === 'before'"
+              class="absolute left-0 top-1 bottom-1 w-0.5 rounded-full bg-sky-400 pointer-events-none"
+            />
+            <div
+              v-if="dropTabId === seg.tab.id && dragTabId && dragTabId !== seg.tab.id && dropPosition === 'after'"
+              class="absolute right-0 top-1 bottom-1 w-0.5 rounded-full bg-sky-400 pointer-events-none"
+            />
             <span class="text-[11px] font-medium truncate flex-1">{{ seg.tab.manifest.title }}</span>
             <button
               type="button"
@@ -252,6 +403,7 @@ onBeforeUnmount(() => {
 
         <!-- New Tab (+) Button: returns to bookshelf keeping open tabs alive -->
         <button
+          v-if="!isPopout"
           type="button"
           class="ml-0.5 w-7 h-7 rounded-md inline-flex items-center justify-center text-[#989fab] hover:text-white hover:bg-white/[0.1] transition shrink-0"
           title="返回书架新开一本漫画标签（保留当前已打开标签）"
@@ -261,9 +413,31 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <!-- Right Actions: Back to Shelf / Close All -->
+      <!-- Right Actions: Split View / Popout Window / Back to Shelf / Close All -->
       <div class="flex items-center gap-1 shrink-0 pl-2 border-l border-white/[0.08]">
         <button
+          v-if="tabs.length >= 2"
+          type="button"
+          class="inline-flex items-center gap-1 px-2 h-7 rounded-md text-[11px] font-medium transition"
+          :class="isSplitActive ? 'bg-sky-500/25 text-sky-300' : 'text-[#c5ccd8] hover:text-white hover:bg-white/[0.09]'"
+          :title="isSplitActive ? '关闭左右分屏' : '左右分屏对比阅读（也可以直接把标签拖到右侧）'"
+          @click="toggleSplitView"
+        >
+          <Columns2 class="w-3.5 h-3.5" />
+          <span class="hidden sm:inline">分屏</span>
+        </button>
+        <button
+          v-if="!isPopout && activeTabId"
+          type="button"
+          class="inline-flex items-center gap-1 px-2 h-7 rounded-md text-[11px] font-medium text-[#c5ccd8] hover:text-white hover:bg-white/[0.09] transition"
+          title="将当前漫画弹出到独立窗口"
+          @click="emit('popoutTab', activeTabId)"
+        >
+          <ExternalLink class="w-3.5 h-3.5" />
+          <span class="hidden md:inline">弹出</span>
+        </button>
+        <button
+          v-if="!isPopout"
           type="button"
           class="inline-flex items-center gap-1 px-2.5 h-7 rounded-md text-[11px] font-medium text-[#c5ccd8] hover:text-white hover:bg-white/[0.09] transition"
           title="收起到书架底部（Esc），不关闭已打开的漫画"
@@ -283,18 +457,92 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Keep-alive Reader Panes (Zero Reload / Preserved Scroll Position!) -->
-    <ComicReaderPane
-      v-for="tab in tabs"
-      :key="tab.id"
-      v-show="tab.id === activeTabId"
-      :manifest="tab.manifest"
-      :initial-progress="tab.progress"
-      :jump-seq="tab.jumpSeq"
-      :active="!minimized && tab.id === activeTabId"
-      @save-progress="(p) => emit('saveProgress', tab.id, p)"
-      @minimize="emit('minimize')"
-    />
+    <!-- Keep-alive Reader Panes (Single or Side-by-Side Split View!) -->
+    <div ref="readerAreaEl" class="relative flex-1 min-h-0 flex overflow-hidden">
+      <!-- Left (Primary) Pane -->
+      <div
+        class="relative min-w-0 h-full flex flex-col"
+        :class="isSplitActive && focusedPane === 'left' ? 'ring-1 ring-inset ring-sky-500/60' : ''"
+        :style="isSplitActive ? { width: `${splitRatio}%` } : { width: '100%' }"
+        @pointerdown="isSplitActive && (focusedPane = 'left')"
+      >
+        <ComicReaderPane
+          v-for="tab in tabs"
+          :key="`left-${tab.id}`"
+          v-show="tab.id === activeTabId"
+          :manifest="tab.manifest"
+          :initial-progress="tab.progress"
+          :jump-seq="tab.jumpSeq"
+          :active="!minimized && tab.id === activeTabId && (!isSplitActive || focusedPane === 'left')"
+          @save-progress="(p) => emit('saveProgress', tab.id, p)"
+          @minimize="emit('minimize')"
+        />
+      </div>
+
+      <!-- Draggable Split Divider -->
+      <div
+        v-if="isSplitActive"
+        class="w-1.5 shrink-0 bg-white/[0.08] hover:bg-sky-500/70 active:bg-sky-400 cursor-col-resize transition-colors flex items-center justify-center relative z-20"
+        title="拖动调整左右分屏宽度"
+        @pointerdown="startDividerDrag"
+      >
+        <span class="w-0.5 h-8 rounded-full bg-white/30" />
+      </div>
+
+      <!-- Right (Split) Pane -->
+      <div
+        v-if="isSplitActive && rightSplitTab"
+        class="relative min-w-0 flex-1 h-full flex flex-col"
+        :class="focusedPane === 'right' ? 'ring-1 ring-inset ring-sky-500/60' : ''"
+        @pointerdown="focusedPane = 'right'"
+      >
+        <div class="h-7 px-2.5 bg-[#111318] border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
+          <span class="text-[11px] font-medium text-[#d0d5df] truncate">分屏：{{ rightSplitTab.manifest.title }}</span>
+          <button
+            type="button"
+            class="p-0.5 rounded hover:bg-white/[0.12] text-[#8d96a5] hover:text-white transition"
+            title="关闭右侧分屏（保留标签）"
+            @click.stop="closeSplitView"
+          >
+            <X class="w-3.5 h-3.5" />
+          </button>
+        </div>
+        <ComicReaderPane
+          :key="`right-${rightSplitTab.id}`"
+          :manifest="rightSplitTab.manifest"
+          :initial-progress="rightSplitTab.progress"
+          :jump-seq="rightSplitTab.jumpSeq"
+          :active="!minimized && focusedPane === 'right'"
+          @save-progress="(p) => emit('saveProgress', rightSplitTab!.id, p)"
+          @minimize="closeSplitView"
+        />
+      </div>
+
+      <!-- Drag-to-Split Overlay Drop Zone -->
+      <div
+        v-if="dragTabId && tabs.length >= 2"
+        class="absolute right-3 top-3 bottom-3 w-[44%] rounded-2xl border-2 border-dashed flex flex-col items-center justify-center gap-2 pointer-events-none z-40 transition-all"
+        :class="
+          dropOverSplitZone
+            ? 'border-sky-400 bg-sky-500/20 text-sky-100 scale-[1.01]'
+            : 'border-white/20 bg-black/30 text-white/60'
+        "
+      >
+        <Columns2 class="w-8 h-8" />
+        <span class="text-sm font-semibold">
+          {{ dropOverSplitZone ? '松开以在右侧分屏阅读' : '拖到这里左右分屏' }}
+        </span>
+      </div>
+    </div>
+
+    <!-- Floating Ghost Tab While Dragging -->
+    <div
+      v-if="dragTabId && dragTabTitle"
+      class="fixed z-[100] pointer-events-none px-3 py-1.5 rounded-lg bg-[#1a1d23]/95 border border-sky-400/70 shadow-2xl text-[11px] font-medium text-white max-w-[200px] truncate"
+      :style="{ left: `${dragPointerX + 12}px`, top: `${dragPointerY - 14}px` }"
+    >
+      {{ dragTabTitle }}
+    </div>
 
     <!-- Backdrop for Context Menus -->
     <div v-if="tabMenu || groupMenu" class="fixed inset-0 z-40" @click="closeMenus" />
@@ -305,6 +553,24 @@ onBeforeUnmount(() => {
       class="fixed z-50 w-52 rounded-xl border border-white/[0.14] bg-[#1a1d23] shadow-2xl p-1.5 text-xs space-y-0.5"
       :style="{ left: `${tabMenu.x}px`, top: `${tabMenu.y}px` }"
     >
+      <button
+        v-if="tabs.length >= 2"
+        type="button"
+        class="w-full px-2.5 py-2 rounded-lg text-left flex items-center gap-2 text-[#dce2ee] hover:bg-white/[0.08] transition"
+        @click="openInSplit(tabMenuTarget.id)"
+      >
+        <Columns2 class="w-3.5 h-3.5 text-sky-400" />
+        在右侧分屏打开
+      </button>
+      <button
+        v-if="!isPopout"
+        type="button"
+        class="w-full px-2.5 py-2 rounded-lg text-left flex items-center gap-2 text-[#dce2ee] hover:bg-white/[0.08] transition"
+        @click="emit('popoutTab', tabMenuTarget.id); closeMenus()"
+      >
+        <ExternalLink class="w-3.5 h-3.5 text-emerald-400" />
+        弹出到独立窗口
+      </button>
       <button
         type="button"
         class="w-full px-2.5 py-2 rounded-lg text-left flex items-center gap-2 text-[#dce2ee] hover:bg-white/[0.08] transition"

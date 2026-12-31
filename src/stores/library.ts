@@ -61,6 +61,7 @@ export const useLibraryStore = defineStore('library', () => {
     ffmpeg_path: '',
     tmdb_api_key: '',
     write_sidecar: true,
+    close_to_tray: false,
   })
   const libraries = ref<Library[]>([])
   const items = ref<Item[]>([])
@@ -400,6 +401,48 @@ export const useLibraryStore = defineStore('library', () => {
       return await invoke<string[]>('list_game_executables', { itemId })
     } catch {
       return []
+    }
+  }
+
+  async function openComicById(itemId: string) {
+    try {
+      const manifest = await invoke<ComicManifest>('get_comic_pages', { itemId })
+      const existing = comicTabs.value.find((t) => t.id === itemId)
+      if (existing) {
+        existing.manifest = manifest
+        activeComicTabId.value = existing.id
+        comicReaderMinimized.value = false
+        return
+      }
+      const list = await invoke<Item[]>('query_items', { query: { media_type: 'comic' } })
+      const found = list.find((i) => i.id === itemId)
+      const initialProgress = found ? parseComicProgress(found.progress_json) : null
+      comicTabs.value.push({
+        id: itemId,
+        manifest,
+        progress: initialProgress,
+        groupId: null,
+        jumpSeq: 0,
+      })
+      activeComicTabId.value = itemId
+      comicReaderMinimized.value = false
+    } catch (e) {
+      showToast(`打开漫画失败: ${String(e)}`, 'error')
+    }
+  }
+
+  async function popoutComicTab(tabId: string) {
+    const tab = comicTabs.value.find((t) => t.id === tabId)
+    if (!tab) return
+    try {
+      await invoke('open_comic_window', {
+        itemId: tab.manifest.item_id,
+        title: tab.manifest.title,
+      })
+      closeComicTab(tabId)
+      showToast(`已在独立窗口打开「${tab.manifest.title}」`, 'success')
+    } catch (e) {
+      showToast(`弹出独立窗口失败: ${String(e)}`, 'error')
     }
   }
 
@@ -1143,6 +1186,8 @@ export const useLibraryStore = defineStore('library', () => {
     launchItem,
     listGameExecutables,
     openComic,
+    openComicById,
+    popoutComicTab,
     switchComicTab,
     minimizeComicReader,
     restoreComicReader,

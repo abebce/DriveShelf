@@ -33,9 +33,9 @@ import type { Item, ItemUpdate, Tag, TagNamespace } from '../types'
 import {
   formatPlayTime,
   formatTag,
+  getTagCategoriesForMedia,
   normalizeNamespace,
   reorderWithinList,
-  TAG_CATEGORIES,
   tagDotClass,
   tagPillClass,
 } from '../utils/format'
@@ -369,6 +369,17 @@ watch(
   },
 )
 
+const isNovel = computed(() => props.item.media_type === 'novel')
+const visibleTagCategories = computed(() => getTagCategoriesForMedia(props.item.media_type))
+const novelFormatBadge = computed(() => {
+  if (!isNovel.value) return null
+  const ext = props.item.rel_path.split('.').pop()?.toLowerCase()
+  if (ext === 'txt' || ext === 'epub' || ext === 'md' || ext === 'markdown' || ext === 'pdf') {
+    return ext === 'markdown' ? 'MD' : ext.toUpperCase()
+  }
+  return null
+})
+
 const progressLabel = computed(() => {
   if (props.item.media_type === 'comic') {
     const p = parseComicProgress(props.item.progress_json)
@@ -385,6 +396,11 @@ const progressLabel = computed(() => {
   if (props.item.media_type === 'video') {
     const p = parseVideoProgress(props.item.progress_json)
     return p ? `上次看到：${p.label ?? `第 ${p.episode + 1} 集`} / 共 ${p.total} 集` : null
+  }
+  if (props.item.media_type === 'novel') {
+    const p = parseNovelProgress(props.item.progress_json)
+    if (!p || p.total_chapters <= 0) return null
+    return `上次读到：第 ${p.chapter + 1} / ${p.total_chapters} 章`
   }
   return null
 })
@@ -409,7 +425,7 @@ const filteredTagCandidates = computed(() => {
 const availableCreateCategories = computed(() => {
   const clean = tagInput.value.trim().toLowerCase()
   if (!clean) return []
-  return TAG_CATEGORIES.filter(
+  return visibleTagCategories.value.filter(
     (cat) =>
       !props.allTags.some(
         (t) => normalizeNamespace(t.namespace) === cat.key && t.name.toLowerCase() === clean,
@@ -711,6 +727,7 @@ async function importCoverBlob(blob: Blob) {
 function onDomDrop(e: DragEvent) {
   e.preventDefault()
   isDraggingCover.value = false
+  if (isNovel.value) return
   const files = Array.from(e.dataTransfer?.files ?? [])
   if (files.length === 0) return
   const file = files.find((f) => f.type.startsWith('image/'))
@@ -722,7 +739,7 @@ function onDomDrop(e: DragEvent) {
 }
 
 function onWindowPaste(e: ClipboardEvent) {
-  if (props.suppressed) return
+  if (props.suppressed || isNovel.value) return
   const items = e.clipboardData?.items
   if (!items) return
   for (const clip of Array.from(items)) {
@@ -764,7 +781,7 @@ onMounted(async () => {
   // Tauri 2 原生文件拖拽监听（从 Windows 资源管理器直接拖入封面图片）
   try {
     const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
-      if (props.suppressed) return
+      if (props.suppressed || isNovel.value) return
       if (event.payload.type === 'enter' || event.payload.type === 'over') {
         isDraggingCover.value = true
       } else if (event.payload.type === 'leave') {
@@ -818,17 +835,18 @@ onBeforeUnmount(() => {
       class="w-full max-w-4xl max-h-[88vh] rounded-2xl border bg-ds-surface shadow-2xl flex flex-col overflow-hidden transition-all"
       :class="isDraggingCover ? 'border-ds-accent ring-2 ring-[var(--accent-ring)]' : 'border-ds-subtle'"
     >
-      <!-- Atmospheric Vnite-style Hero Banner -->
+      <!-- Atmospheric Vnite-style Hero Banner (simplified without cover for novels) -->
       <div class="relative overflow-hidden border-b border-ds-hairline shrink-0">
         <!-- Blurred ambient backdrop (<img> avoids CSS url() escaping issues on paths with spaces/parens) -->
         <img
-          v-if="coverUrl"
+          v-if="coverUrl && !isNovel"
           :src="coverUrl"
           alt=""
           aria-hidden="true"
           class="absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-30 dark:opacity-25 pointer-events-none select-none"
         />
         <div
+          v-if="!isNovel"
           class="absolute inset-0 bg-gradient-to-b from-ds-surface/50 via-ds-surface/80 to-ds-surface pointer-events-none"
         />
 
@@ -843,9 +861,12 @@ onBeforeUnmount(() => {
         </button>
 
         <!-- Hero Content -->
-        <div class="relative z-10 px-6 pt-6 pb-5 flex flex-col sm:flex-row gap-6 items-start">
-          <!-- Cover Frame (Natural Aspect Ratio, Zero Crop — Click / Drop / Ctrl+V) -->
-          <div class="shrink-0 flex flex-col items-center gap-2">
+        <div
+          class="relative z-10 px-6 flex flex-col sm:flex-row gap-6 items-start"
+          :class="isNovel ? 'pt-5 pb-4' : 'pt-6 pb-5'"
+        >
+          <!-- Cover Frame (Natural Aspect Ratio, Zero Crop — hidden for novels) -->
+          <div v-if="!isNovel" class="shrink-0 flex flex-col items-center gap-2">
             <div
               class="relative rounded-xl overflow-hidden border border-ds-subtle bg-ds-inset shadow-lg group cursor-pointer"
               :class="detailCoverStyle ? '' : coverPlaceholderClass"
@@ -935,8 +956,15 @@ onBeforeUnmount(() => {
                 @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
               />
 
-              <!-- ASMR-only RJ Code & Progress / Video Category -->
+              <!-- ASMR-only RJ Code & Novel Format & Progress / Video Category -->
               <div class="mt-1.5 flex flex-wrap items-center gap-2.5">
+                <span
+                  v-if="isNovel && novelFormatBadge"
+                  class="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border border-ds-subtle bg-ds-inset text-ds-secondary"
+                >
+                  {{ novelFormatBadge }}
+                </span>
+
                 <div
                   v-if="item.media_type === 'audio'"
                   class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-ds-hairline bg-ds-inset/80 text-xs"
@@ -1121,7 +1149,7 @@ onBeforeUnmount(() => {
                   全部
                 </button>
                 <button
-                  v-for="cat in TAG_CATEGORIES"
+                  v-for="cat in visibleTagCategories"
                   :key="cat.key"
                   type="button"
                   class="px-2 py-1 rounded-md text-[11px] font-medium inline-flex items-center gap-1.5 transition"

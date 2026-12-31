@@ -12,7 +12,9 @@ use media::ComicCache;
 use novel::NovelCache;
 use std::sync::Mutex;
 use tauri::http::{header, Response, StatusCode};
-use tauri::Manager;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, WindowEvent};
 
 fn serve_comic_page(state: &AppState, path: &str) -> Response<Vec<u8>> {
     let trimmed = path.trim_start_matches('/');
@@ -189,6 +191,66 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出 DriveShelf", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("DriveShelf")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _ = tray_builder.build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    let state = window.app_handle().state::<AppState>();
+                    let close_to_tray = std::fs::read_to_string(&state.paths.config_path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<models::AppConfig>(&s).ok())
+                        .map(|c| c.close_to_tray)
+                        .unwrap_or(false);
+                    if close_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
         .manage(AppState {
             paths,
             conn: Mutex::new(conn),
@@ -251,6 +313,7 @@ pub fn run() {
             commands::preview_title_cleanup,
             commands::apply_title_cleanup,
             commands::open_external_file,
+            commands::open_comic_window,
         ])
         .run(tauri::generate_context!())
         .expect("启动 DriveShelf 失败");

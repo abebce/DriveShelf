@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   GitMerge,
   GripVertical,
   Pencil,
@@ -11,11 +13,11 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next'
-import type { Tag, TagNamespace } from '../types'
+import type { MediaType, Tag, TagNamespace } from '../types'
 import {
   formatTag,
+  getTagCategoriesForMedia,
   normalizeNamespace,
-  TAG_CATEGORIES,
   tagDotClass,
 } from '../utils/format'
 
@@ -23,6 +25,7 @@ const props = defineProps<{
   groupedTags: Record<TagNamespace, Tag[]>
   allTags: Tag[]
   selectedFilters: string[]
+  mediaType?: MediaType
 }>()
 
 const emit = defineEmits<{
@@ -63,6 +66,22 @@ function persistCollapsedGroups(next: Record<TagNamespace, boolean>) {
 
 const collapsedGroups = ref<Record<TagNamespace, boolean>>(loadCollapsedGroups())
 
+const visibleCategories = computed(() => getTagCategoriesForMedia(props.mediaType))
+
+const allVisibleCollapsed = computed(() =>
+  visibleCategories.value.every((c) => Boolean(collapsedGroups.value[c.key])),
+)
+
+function toggleAllGroups() {
+  const nextCollapsed = !allVisibleCollapsed.value
+  const next = { ...collapsedGroups.value }
+  for (const cat of visibleCategories.value) {
+    next[cat.key] = nextCollapsed
+  }
+  collapsedGroups.value = next
+  persistCollapsedGroups(next)
+}
+
 function toggleGroup(ns: TagNamespace) {
   const next = {
     ...collapsedGroups.value,
@@ -81,6 +100,15 @@ const newTagName = ref('')
 const newTagNs = ref<TagNamespace>('tag')
 const showCreator = ref(false)
 const newTagInputEl = ref<HTMLInputElement | null>(null)
+
+watch(
+  () => props.mediaType,
+  () => {
+    if (!visibleCategories.value.some((c) => c.key === newTagNs.value)) {
+      newTagNs.value = 'tag'
+    }
+  },
+)
 
 function toggleCreator() {
   showCreator.value = !showCreator.value
@@ -340,19 +368,30 @@ function confirmDelete() {
           <TagIcon class="w-3.5 h-3.5 text-ds-muted shrink-0" />
           <span class="truncate">Tag 目录</span>
         </span>
-        <button
-          type="button"
-          class="p-1 rounded-md transition shrink-0"
-          :class="
-            showCreator
-              ? 'bg-[var(--accent-soft)] text-ds-accent'
-              : 'text-ds-muted hover:text-ds-primary hover:bg-ds-hover'
-          "
-          title="新建 Tag"
-          @click="toggleCreator"
-        >
-          <Plus class="w-3.5 h-3.5 transition-transform duration-200" :class="showCreator ? 'rotate-45' : ''" />
-        </button>
+        <div class="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            class="p-1 rounded-md text-ds-muted hover:text-ds-primary hover:bg-ds-hover transition"
+            :title="allVisibleCollapsed ? '一键展开全部分类' : '一键折叠全部分类'"
+            @click="toggleAllGroups"
+          >
+            <ChevronsUpDown v-if="allVisibleCollapsed" class="w-3.5 h-3.5" />
+            <ChevronsDownUp v-else class="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            class="p-1 rounded-md transition"
+            :class="
+              showCreator
+                ? 'bg-[var(--accent-soft)] text-ds-accent'
+                : 'text-ds-muted hover:text-ds-primary hover:bg-ds-hover'
+            "
+            title="新建 Tag"
+            @click="toggleCreator"
+          >
+            <Plus class="w-3.5 h-3.5 transition-transform duration-200" :class="showCreator ? 'rotate-45' : ''" />
+          </button>
+        </div>
       </div>
 
       <!-- Animated Collapsible Tag Creator -->
@@ -361,7 +400,7 @@ function confirmDelete() {
           <div class="pt-2 space-y-1.5">
             <div class="flex gap-1">
               <button
-                v-for="cat in TAG_CATEGORIES"
+                v-for="cat in visibleCategories"
                 :key="cat.key"
                 type="button"
                 class="flex-1 py-1 rounded-md text-[10px] font-medium border transition truncate px-1"
@@ -398,10 +437,10 @@ function confirmDelete() {
       </div>
     </div>
 
-    <!-- Fixed 3 Collapsible Categories with Smooth Accordions -->
+    <!-- Collapsible Categories with Smooth Accordions -->
     <div class="ds-tag-scroll flex-1 overflow-y-auto px-2 pt-2.5 pb-5 space-y-2.5">
       <section
-        v-for="cat in TAG_CATEGORIES"
+        v-for="cat in visibleCategories"
         :key="cat.key"
         :data-tag-group="cat.key"
         class="space-y-0.5"
@@ -569,9 +608,9 @@ function confirmDelete() {
                 v-model="renameModal.namespace"
                 class="w-full px-2.5 py-2 rounded-lg border border-ds-subtle bg-ds-inset text-ds-primary focus:outline-none focus:border-ds-accent"
               >
-                <option value="circle">社团 / 作者</option>
-                <option value="series">系列</option>
-                <option value="tag">标签</option>
+                <option v-for="cat in visibleCategories" :key="cat.key" :value="cat.key">
+                  {{ cat.label }}
+                </option>
               </select>
             </label>
             <label class="block space-y-1">

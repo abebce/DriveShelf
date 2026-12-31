@@ -117,6 +117,13 @@ export const TAG_CATEGORIES: ReadonlyArray<{
   { key: 'tag', label: '标签', shortLabel: '标签', emptyHint: '暂无自定义标签' },
 ]
 
+export function getTagCategoriesForMedia(mediaType?: MediaType | 'settings') {
+  if (!mediaType || mediaType === 'game' || mediaType === 'settings') {
+    return TAG_CATEGORIES
+  }
+  return TAG_CATEGORIES.filter((c) => c.key !== 'series')
+}
+
 export const NAMESPACE_LABELS: Record<string, string> = {
   circle: '社团 / 作者',
   artist: '社团 / 作者',
