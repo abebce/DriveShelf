@@ -382,10 +382,10 @@ onBeforeUnmount(() => {
     v-show="!minimized"
     class="fixed inset-0 z-50 bg-[#0d0e11] text-[#edeff3] flex flex-col select-none"
   >
-    <!-- Browser-Style Top Tab Strip -->
+    <!-- Browser-Style Top Tab Strip (slim 36px, holds the ONLY copy of each comic title) -->
     <div
       ref="tabStripEl"
-      class="h-10 px-2 bg-[#0a0b0e] border-b border-white/[0.08] flex items-center gap-1 shrink-0 relative z-30"
+      class="h-9 px-2 bg-[#0a0b0e] border-b border-white/[0.08] flex items-center gap-1 shrink-0 relative z-30"
     >
       <div class="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar">
         <template v-for="seg in segments" :key="seg.kind === 'group' ? seg.group.id : seg.tab.id">
@@ -466,7 +466,7 @@ onBeforeUnmount(() => {
           <div
             v-else
             :data-comic-tab-id="seg.tab.id"
-            class="group relative flex items-center gap-1.5 h-8 pl-2.5 pr-1.5 rounded-t-lg border border-b-0 max-w-[215px] min-w-[110px] cursor-pointer transition shrink-0"
+            class="group relative flex items-center gap-1.5 h-7 pl-2.5 pr-1.5 rounded-t-lg border border-b-0 max-w-[215px] min-w-[110px] cursor-pointer transition shrink-0"
             :class="[
               isTabVisibleInReader(seg.tab.id)
                 ? isSplitActive && paneSideOf(seg.tab.id)
@@ -524,13 +524,22 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <!-- Right Actions: Split View / Back to Shelf / Close All -->
+      <!-- Right Actions: Swap (when split) / Split View / Back to Shelf / Close All -->
       <div class="flex items-center gap-1 shrink-0 pl-2 border-l border-white/[0.08]">
+        <button
+          v-if="isSplitActive"
+          type="button"
+          class="p-1.5 rounded-md text-[#c5ccd8] hover:text-white hover:bg-white/[0.09] transition"
+          title="交换左右画面"
+          @click="swapSplitPanes"
+        >
+          <ArrowLeftRight class="w-3.5 h-3.5" />
+        </button>
         <button
           v-if="tabs.length >= 2"
           type="button"
-          class="inline-flex items-center gap-1 px-2.5 h-7 rounded-md text-[11px] font-medium transition"
-          :class="isSplitActive ? 'bg-sky-500/25 text-sky-300' : 'text-[#c5ccd8] hover:text-white hover:bg-white/[0.09]'"
+          class="inline-flex items-center gap-1 px-2 h-7 rounded-md text-[11px] font-medium transition"
+          :class="isSplitActive ? 'bg-sky-500/20 text-sky-300' : 'text-[#c5ccd8] hover:text-white hover:bg-white/[0.09]'"
           :title="isSplitActive ? '退出拆分视图（保留全部标签）' : '开启拆分视图（也可直接将标签拖到左半屏或右半屏）'"
           @click="toggleSplitView"
         >
@@ -539,7 +548,7 @@ onBeforeUnmount(() => {
         </button>
         <button
           type="button"
-          class="inline-flex items-center gap-1 px-2.5 h-7 rounded-md text-[11px] font-medium text-[#c5ccd8] hover:text-white hover:bg-white/[0.09] transition"
+          class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#c5ccd8] hover:text-white hover:bg-white/[0.09] transition"
           title="收起到书架底部（Esc），不关闭已打开的漫画"
           @click="emit('minimize')"
         >
@@ -552,7 +561,7 @@ onBeforeUnmount(() => {
           title="关闭全部标签并退出阅读器"
           @click="emit('closeAll')"
         >
-          <X class="w-4 h-4" />
+          <X class="w-3.5 h-3.5" />
         </button>
       </div>
     </div>
@@ -569,59 +578,15 @@ onBeforeUnmount(() => {
         :class="paneContainerClass(tab.id)"
         @pointerdown="focusPaneByTabId(tab.id)"
       >
-        <!-- Sleek Chrome-style Split View Pane Header -->
-        <div
-          v-if="isSplitActive"
-          class="h-7 px-2.5 bg-[#101216] border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0"
-        >
-          <div class="flex items-center gap-1.5 min-w-0">
-            <span
-              class="w-1.5 h-1.5 rounded-full shrink-0 transition"
-              :class="isPaneFocused(tab.id) ? 'bg-sky-400' : 'bg-white/25'"
-            />
-            <span class="text-[10px] font-medium text-[#8e98aa] shrink-0">
-              {{ paneSideOf(tab.id) === 'left' ? '左侧' : '右侧' }}
-            </span>
-            <span class="text-[11px] font-medium text-[#d8dde7] truncate">
-              {{ tab.manifest.title }}
-            </span>
-          </div>
-
-          <div class="flex items-center gap-0.5 shrink-0">
-            <button
-              type="button"
-              class="p-1 rounded hover:bg-white/[0.1] text-[#8d96a5] hover:text-white transition"
-              title="交换左右画面"
-              @click.stop="swapSplitPanes"
-            >
-              <ArrowLeftRight class="w-3 h-3" />
-            </button>
-            <button
-              type="button"
-              class="p-1 rounded hover:bg-white/[0.1] text-[#8d96a5] hover:text-white transition"
-              title="仅展开此漫画"
-              @click.stop="expandOnlyTab(tab.id)"
-            >
-              <Maximize2 class="w-3 h-3" />
-            </button>
-            <button
-              type="button"
-              class="p-1 rounded hover:bg-white/[0.1] text-[#8d96a5] hover:text-white transition"
-              title="退出拆分视图（保留全部标签）"
-              @click.stop="closeSplitView"
-            >
-              <X class="w-3 h-3" />
-            </button>
-          </div>
-        </div>
-
         <ComicReaderPane
           :manifest="tab.manifest"
           :initial-progress="tab.progress"
           :jump-seq="tab.jumpSeq"
           :active="!minimized && isPaneFocused(tab.id)"
+          :in-split="isSplitActive"
           @save-progress="(p) => emit('saveProgress', tab.id, p)"
           @minimize="isSplitActive ? closeSplitView() : emit('minimize')"
+          @expand-only="expandOnlyTab(tab.id)"
         />
       </div>
 

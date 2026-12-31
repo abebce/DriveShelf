@@ -25,11 +25,13 @@ const props = defineProps<{
   initialProgress?: ComicProgress | null
   jumpSeq?: number
   active: boolean
+  inSplit?: boolean
 }>()
 
 const emit = defineEmits<{
   saveProgress: [progress: ComicProgress]
   minimize: []
+  expandOnly: []
 }>()
 
 const totalPages = computed(() => props.manifest.pages.length)
@@ -340,21 +342,27 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="flex-1 min-h-0 flex flex-col">
-    <!-- Reader Controls Bar -->
-    <header class="h-11 px-3 bg-[#14161a]/95 border-b border-white/[0.08] flex items-center gap-2 shrink-0 relative z-20 min-w-0">
-      <div class="min-w-0 flex-1 flex items-center gap-2">
-        <span class="text-xs font-medium truncate text-[#e5e9f0]">{{ manifest.title }}</span>
+    <!-- Slim Single-Row Reader Controls Bar (Title lives in tab strip — zero duplication!) -->
+    <header class="h-9 px-2.5 bg-[#14161a]/95 border-b border-white/[0.08] flex items-center gap-2 shrink-0 relative z-20 min-w-0">
+      <div class="min-w-0 flex-1 flex items-center gap-1.5">
+        <!-- Subtle active-pane focus indicator dot (only when split) -->
+        <span
+          v-if="inSplit"
+          class="w-1.5 h-1.5 rounded-full shrink-0 transition"
+          :class="active ? 'bg-sky-400' : 'bg-white/25'"
+          :title="active ? '当前键盘控制此侧' : '点击此侧切换键盘控制'"
+        />
 
         <!-- Multi-Volume Exact Jump Selector -->
         <div v-if="hasMultiVolumes" class="relative shrink-0">
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md border border-white/[0.14] bg-white/[0.06] hover:bg-white/[0.12] text-[#dce2ee] transition max-w-[220px]"
+            class="inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-md border border-white/[0.12] bg-white/[0.05] hover:bg-white/[0.11] text-[#dce2ee] transition max-w-[160px]"
             title="选择分卷直接跳转阅读"
             @click="showVolumeMenu = !showVolumeMenu"
           >
-            <List class="w-3.5 h-3.5 text-[#7cb0ff] shrink-0" />
-            <span class="truncate">第 {{ currentVolumeIndex + 1 }}/{{ volumes.length }} 卷</span>
+            <List class="w-3 h-3 text-[#7cb0ff] shrink-0" />
+            <span class="truncate">{{ currentVolumeIndex + 1 }}/{{ volumes.length }} 卷</span>
             <ChevronDown class="w-3 h-3 opacity-70 shrink-0" />
           </button>
 
@@ -362,7 +370,7 @@ onBeforeUnmount(() => {
 
           <div
             v-if="showVolumeMenu"
-            class="absolute left-0 top-full mt-1.5 z-20 w-80 max-h-80 overflow-y-auto rounded-xl border border-white/[0.12] bg-[#1a1d23] shadow-2xl p-1.5 space-y-0.5"
+            class="absolute left-0 top-full mt-1.5 z-20 w-72 max-h-80 overflow-y-auto rounded-xl border border-white/[0.12] bg-[#1a1d23] shadow-2xl p-1.5 space-y-0.5"
           >
             <div class="px-2.5 py-1.5 text-[11px] text-[#8d96a5] border-b border-white/[0.07] mb-1">
               选择分卷直接跳转（共 {{ volumes.length }} 卷 · {{ totalPages }} 页）
@@ -386,43 +394,36 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
-
-        <span
-          v-else-if="manifest.is_archive"
-          class="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.07] text-[#989fab] shrink-0"
-        >
-          免解压直读
-        </span>
       </div>
 
-      <div class="ml-auto flex items-center gap-1.5 text-xs shrink-0">
+      <div class="ml-auto flex items-center gap-1.5 text-[11px] shrink-0">
         <div class="flex rounded-md border border-white/[0.12] overflow-hidden">
           <button
-            class="px-2 py-1 inline-flex items-center gap-1 transition"
+            class="px-1.5 py-1 inline-flex items-center gap-1 transition whitespace-nowrap"
             :class="mode === 'single' ? 'bg-[#4c8bf5] text-white' : 'hover:bg-white/[0.07] text-[#989fab]'"
             title="单页模式"
             @click="mode = 'single'"
           >
-            <Square class="w-3.5 h-3.5" />
-            单页
+            <Square class="w-3 h-3" />
+            <span v-if="!inSplit">单页</span>
           </button>
           <button
-            class="px-2 py-1 inline-flex items-center gap-1 transition"
+            class="px-1.5 py-1 inline-flex items-center gap-1 transition whitespace-nowrap"
             :class="mode === 'double' ? 'bg-[#4c8bf5] text-white' : 'hover:bg-white/[0.07] text-[#989fab]'"
             title="双页模式"
             @click="mode = 'double'"
           >
-            <Columns2 class="w-3.5 h-3.5" />
-            双页
+            <Columns2 class="w-3 h-3" />
+            <span v-if="!inSplit">双页</span>
           </button>
           <button
-            class="px-2 py-1 inline-flex items-center gap-1 transition"
+            class="px-1.5 py-1 inline-flex items-center gap-1 transition whitespace-nowrap"
             :class="mode === 'webtoon' ? 'bg-[#4c8bf5] text-white' : 'hover:bg-white/[0.07] text-[#989fab]'"
             title="滚动模式（垂直连续阅读，支持缩放）"
             @click="mode = 'webtoon'; jumpToPage(currentPage)"
           >
-            <ScrollText class="w-3.5 h-3.5" />
-            滚动
+            <ScrollText class="w-3 h-3" />
+            <span v-if="!inSplit">滚动</span>
           </button>
         </div>
 
@@ -433,16 +434,16 @@ onBeforeUnmount(() => {
         >
           <button
             type="button"
-            class="px-1.5 py-1 hover:bg-white/[0.08] text-[#989fab] hover:text-white disabled:opacity-35 transition"
+            class="px-1 py-1 hover:bg-white/[0.08] text-[#989fab] hover:text-white disabled:opacity-35 transition"
             :disabled="webtoonZoom <= MIN_ZOOM"
             title="缩小 (Ctrl -)"
             @click="zoomOut"
           >
-            <Minus class="w-3.5 h-3.5" />
+            <Minus class="w-3 h-3" />
           </button>
           <button
             type="button"
-            class="px-2 py-1 font-mono text-[11px] text-[#dce2ee] hover:bg-white/[0.08] min-w-[46px] text-center transition"
+            class="px-1.5 py-1 font-mono text-[10px] text-[#dce2ee] hover:bg-white/[0.08] min-w-[38px] text-center transition"
             title="点击重置为 100% (Ctrl 0)"
             @click="resetZoom"
           >
@@ -450,33 +451,43 @@ onBeforeUnmount(() => {
           </button>
           <button
             type="button"
-            class="px-1.5 py-1 hover:bg-white/[0.08] text-[#989fab] hover:text-white disabled:opacity-35 transition"
+            class="px-1 py-1 hover:bg-white/[0.08] text-[#989fab] hover:text-white disabled:opacity-35 transition"
             :disabled="webtoonZoom >= MAX_ZOOM"
             title="放大 (Ctrl +)"
             @click="zoomIn"
           >
-            <Plus class="w-3.5 h-3.5" />
+            <Plus class="w-3 h-3" />
           </button>
         </div>
 
         <button
           v-else
-          class="px-2 py-1 rounded-md border transition inline-flex items-center gap-1"
+          class="px-1.5 py-1 rounded-md border transition inline-flex items-center gap-1 whitespace-nowrap"
           :class="
             fitWidth
               ? 'border-[#4c8bf5]/60 bg-[#4c8bf5]/15 text-[#7cb0ff]'
               : 'border-white/[0.12] text-[#989fab] hover:bg-white/[0.07]'
           "
-          title="切换适应高度/适应宽度"
+          :title="fitWidth ? '当前：适应宽度（点击切换适应高度）' : '当前：适应高度（点击切换适应宽度）'"
           @click="fitWidth = !fitWidth"
         >
-          <Maximize2 class="w-3.5 h-3.5" />
-          {{ fitWidth ? '适应宽' : '适应高' }}
+          <Maximize2 class="w-3 h-3" />
+          <span v-if="!inSplit">{{ fitWidth ? '适应宽' : '适应高' }}</span>
         </button>
 
-        <span class="font-mono text-[#989fab] px-1 whitespace-nowrap">
-          {{ totalPages > 0 ? currentPage + 1 : 0 }} / {{ totalPages }}
+        <span class="font-mono text-[#989fab] px-1 whitespace-nowrap tabular-nums">
+          {{ totalPages > 0 ? currentPage + 1 : 0 }}/{{ totalPages }}
         </span>
+
+        <button
+          v-if="inSplit"
+          type="button"
+          class="p-1 rounded hover:bg-white/[0.1] text-[#8d96a5] hover:text-white transition"
+          title="仅展开此漫画"
+          @click.stop="emit('expandOnly')"
+        >
+          <Maximize2 class="w-3 h-3" />
+        </button>
       </div>
     </header>
 
