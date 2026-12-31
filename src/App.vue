@@ -1172,9 +1172,11 @@ function isGameCleared(item: Item): boolean {
                   :class="
                     batchSelectedSet.has(item.id)
                       ? 'border-ds-accent ring-2 ring-[var(--accent-ring)]'
-                      : store.selectedItemId === item.id
-                        ? 'border-ds-accent/80 ring-1 ring-[var(--accent-ring)]'
-                        : 'border-ds-hairline hover:border-ds-subtle'
+                      : store.isGameRunning(item.id)
+                        ? 'border-emerald-500/75 ring-2 ring-emerald-500/40'
+                        : store.selectedItemId === item.id
+                          ? 'border-ds-accent/80 ring-1 ring-[var(--accent-ring)]'
+                          : 'border-ds-hairline hover:border-ds-subtle'
                   "
                   @click="handleCardClick(item)"
                   @dblclick="handleCardDblClick(item)"
@@ -1233,6 +1235,15 @@ function isGameCleared(item: Item): boolean {
                     >
                       <Check class="w-3.5 h-3.5" />
                     </div>
+
+                    <!-- Live Steam-Style Running Game Badge -->
+                    <span
+                      v-if="item.media_type === 'game' && store.isGameRunning(item.id) && !store.batchMode"
+                      class="absolute top-2 left-2 z-[3] text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-600/95 text-white backdrop-blur-sm inline-flex items-center gap-1.5 shadow-md"
+                    >
+                      <span class="w-1.5 h-1.5 rounded-full bg-emerald-200 animate-pulse" />
+                      运行中
+                    </span>
 
                     <!-- Video Episode Count (Only when multi-episode series) -->
                     <span
@@ -1332,12 +1343,13 @@ function isGameCleared(item: Item): boolean {
                         @change="(val) => store.setItemRating(item.id, val)"
                       />
                       <span
-                        v-if="item.media_type === 'game' && formatPlayTime(item.play_time_sec)"
-                        class="inline-flex items-center gap-1 text-[11px] font-mono text-ds-muted shrink-0"
-                        :title="`已游玩 ${formatPlayTime(item.play_time_sec)}`"
+                        v-if="item.media_type === 'game' && (store.isGameRunning(item.id) || formatPlayTime(item.play_time_sec))"
+                        class="inline-flex items-center gap-1 text-[11px] font-mono shrink-0"
+                        :class="store.isGameRunning(item.id) ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-ds-muted'"
+                        :title="store.isGameRunning(item.id) ? '正在运行中' : `已游玩 ${formatPlayTime(item.play_time_sec)}`"
                       >
-                        <Clock class="w-3 h-3 opacity-75" />
-                        {{ formatPlayTime(item.play_time_sec) }}
+                        <Clock class="w-3 h-3 opacity-80" />
+                        {{ store.isGameRunning(item.id) ? (formatPlayTime(item.play_time_sec) ?? '运行中') : formatPlayTime(item.play_time_sec) }}
                       </span>
                     </div>
                   </div>
@@ -1501,6 +1513,7 @@ function isGameCleared(item: Item): boolean {
       :cover-version="store.coverVersion"
       :initial-cover-size="coverSizes[store.selectedItem.id] ?? null"
       :locale-emulator-configured="Boolean(store.config.locale_emulator_path.trim())"
+      :is-running="store.isGameRunning(store.selectedItem.id)"
       :suppressed="Boolean((store.comicTabs.length > 0 && !store.comicReaderMinimized) || store.activeNovel || store.activeVideo || store.showVolumeGroupModal || store.activeCoverCrop || showMergeModal)"
       :load-executables="store.listGameExecutables"
       :load-comic-volumes="store.getComicVolumes"

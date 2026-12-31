@@ -285,6 +285,7 @@ pub fn run() {
             commands::update_item,
             commands::open_item_folder,
             commands::launch_item,
+            commands::get_running_games,
             commands::list_game_executables,
             commands::get_comic_pages,
             commands::merge_comic_collection,

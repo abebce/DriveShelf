@@ -30,6 +30,7 @@ fn tracker_registry() -> &'static Mutex<HashSet<String>> {
 }
 
 struct TrackerGuard {
+    app: tauri::AppHandle,
     item_id: String,
 }
 
@@ -38,7 +39,22 @@ impl Drop for TrackerGuard {
         if let Ok(mut set) = tracker_registry().lock() {
             set.remove(&self.item_id);
         }
+        let _ = self.app.emit(
+            "game-running-changed",
+            serde_json::json!({
+                "item_id": self.item_id,
+                "running": false,
+            }),
+        );
     }
+}
+
+#[tauri::command]
+pub fn get_running_games() -> Vec<String> {
+    tracker_registry()
+        .lock()
+        .map(|set| set.iter().cloned().collect())
+        .unwrap_or_default()
 }
 
 #[cfg(windows)]
@@ -681,6 +697,13 @@ pub fn launch_item(
                     .map(|mut set| set.insert(item_id.clone()))
                     .unwrap_or(false);
                 if should_track {
+                    let _ = app.emit(
+                        "game-running-changed",
+                        serde_json::json!({
+                            "item_id": item_id,
+                            "running": true,
+                        }),
+                    );
                     let tracked_id = item_id.clone();
                     let watch_dir = if abs.is_dir() && abs.parent().is_some() {
                         Some(abs.clone())
@@ -691,6 +714,7 @@ pub fn launch_item(
                     let app_handle = app.clone();
                     std::thread::spawn(move || {
                         let _guard = TrackerGuard {
+                            app: app_handle.clone(),
                             item_id: tracked_id.clone(),
                         };
                         let started = Instant::now();

@@ -23,6 +23,22 @@ export function formatPlayTime(seconds: number | null | undefined): string | nul
   return `${display} 小时`
 }
 
+export function formatLastPlayed(unixSec: number | null | undefined, nowSec = Math.floor(Date.now() / 1000)): string | null {
+  if (unixSec == null || !Number.isFinite(unixSec) || unixSec <= 0) return null
+  const diff = Math.max(0, nowSec - unixSec)
+  if (diff < 60) return '刚刚'
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`
+  const days = Math.floor(diff / 86400)
+  if (days === 1) return '昨天'
+  if (days < 7) return `${days} 天前`
+  const d = new Date(unixSec * 1000)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}/${m}/${day}`
+}
+
 export function normalizeNamespace(ns: string): TagNamespace {
   const clean = ns.trim().toLowerCase()
   if (clean === 'circle' || clean === 'artist' || clean === 'author' || clean === '社团' || clean === '作者' || clean === '社团/作者') {

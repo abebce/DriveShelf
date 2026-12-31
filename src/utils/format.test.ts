@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest'
 import {
   displayTagFilter,
   formatBytes,
+  formatLastPlayed,
   formatPlayTime,
   formatTag,
+  getTagCategoriesForMedia,
   normalizeNamespace,
   parseTagsInput,
   reorderWithinList,
@@ -76,5 +78,24 @@ describe('format utils', () => {
     expect(reorderWithinList(['a', 'b', 'c', 'd'], 3, 1)).toEqual(['a', 'd', 'b', 'c'])
     expect(reorderWithinList(['a', 'b', 'c'], 0, 2)).toEqual(['b', 'c', 'a'])
     expect(reorderWithinList(['a', 'b'], -1, 1)).toEqual(['a', 'b'])
+  })
+
+  it('formats relative last played timestamps cleanly', () => {
+    const now = 1_700_000_000
+    expect(formatLastPlayed(null, now)).toBeNull()
+    expect(formatLastPlayed(0, now)).toBeNull()
+    expect(formatLastPlayed(now - 20, now)).toBe('刚刚')
+    expect(formatLastPlayed(now - 300, now)).toBe('5 分钟前')
+    expect(formatLastPlayed(now - 7200, now)).toBe('2 小时前')
+    expect(formatLastPlayed(now - 90000, now)).toBe('昨天')
+    expect(formatLastPlayed(now - 3 * 86400, now)).toBe('3 天前')
+  })
+
+  it('hides series category for non-game media types', () => {
+    expect(getTagCategoriesForMedia('game').map((c) => c.key)).toEqual(['circle', 'series', 'tag'])
+    expect(getTagCategoriesForMedia('comic').map((c) => c.key)).toEqual(['circle', 'tag'])
+    expect(getTagCategoriesForMedia('novel').map((c) => c.key)).toEqual(['circle', 'tag'])
+    expect(getTagCategoriesForMedia('video').map((c) => c.key)).toEqual(['circle', 'tag'])
+    expect(getTagCategoriesForMedia('audio').map((c) => c.key)).toEqual(['circle', 'tag'])
   })
 })

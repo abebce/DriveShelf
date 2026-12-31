@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import type {
@@ -52,7 +52,77 @@ export type SortOption =
   | 'play_time_desc'
   | 'title_asc'
 
+const VIEW_PREFS_STORAGE_KEY = 'driveshelf_view_prefs_v1'
+const VALID_MEDIA_TYPES: ReadonlyArray<MediaType> = ['game', 'comic', 'novel', 'video', 'audio']
+
+interface PerMediaViewState {
+  sortBy: SortOption
+  ratingFilter: RatingFilter
+  clearedFilter: ClearedFilter
+  reviewFilter: ReviewFilter
+  untaggedOnly: boolean
+  selectedTagFilters: string[]
+  activeVideoCategory: 'all' | 'movie' | 'series'
+}
+
+interface SavedViewPrefs {
+  lastNav: MediaType
+  perMedia: Partial<Record<MediaType, Partial<PerMediaViewState>>>
+}
+
+function defaultViewStateFor(mediaType: MediaType): PerMediaViewState {
+  return {
+    sortBy: mediaType === 'novel' ? 'manual' : 'updated_desc',
+    ratingFilter: 'all',
+    clearedFilter: 'all',
+    reviewFilter: 'all',
+    untaggedOnly: false,
+    selectedTagFilters: [],
+    activeVideoCategory: 'all',
+  }
+}
+
+function loadSavedViewPrefs(): SavedViewPrefs {
+  try {
+    const raw = localStorage.getItem(VIEW_PREFS_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SavedViewPrefs>
+      const lastNav =
+        parsed.lastNav && VALID_MEDIA_TYPES.includes(parsed.lastNav) ? parsed.lastNav : 'game'
+      return {
+        lastNav,
+        perMedia: parsed.perMedia && typeof parsed.perMedia === 'object' ? parsed.perMedia : {},
+      }
+    }
+  } catch {
+    // ignore corrupted localStorage value
+  }
+  return { lastNav: 'game', perMedia: {} }
+}
+
+function persistViewPrefs(prefs: SavedViewPrefs) {
+  try {
+    localStorage.setItem(VIEW_PREFS_STORAGE_KEY, JSON.stringify(prefs))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export const useLibraryStore = defineStore('library', () => {
+  const savedViewPrefs = loadSavedViewPrefs()
+  const initialMedia = savedViewPrefs.lastNav
+  const initialState: PerMediaViewState = {
+    ...defaultViewStateFor(initialMedia),
+    ...(savedViewPrefs.perMedia[initialMedia] ?? {}),
+  }
+  const perMediaState = ref<Record<MediaType, PerMediaViewState>>({
+    game: { ...defaultViewStateFor('game'), ...(savedViewPrefs.perMedia.game ?? {}) },
+    comic: { ...defaultViewStateFor('comic'), ...(savedViewPrefs.perMedia.comic ?? {}) },
+    novel: { ...defaultViewStateFor('novel'), ...(savedViewPrefs.perMedia.novel ?? {}) },
+    video: { ...defaultViewStateFor('video'), ...(savedViewPrefs.perMedia.video ?? {}) },
+    audio: { ...defaultViewStateFor('audio'), ...(savedViewPrefs.perMedia.audio ?? {}) },
+  })
+
   const envInfo = ref<EnvironmentInfo | null>(null)
   const config = ref<AppConfig>({
     video_player_path: '',
@@ -66,18 +136,60 @@ export const useLibraryStore = defineStore('library', () => {
   const libraries = ref<Library[]>([])
   const items = ref<Item[]>([])
   const tags = ref<Tag[]>([])
+  const runningGameIds = ref<string[]>([])
 
-  const activeNav = ref<MediaType | 'settings'>('game')
-  const activeVideoCategory = ref<'all' | 'movie' | 'series'>('all')
+  const activeNav = ref<MediaType | 'settings'>(initialMedia)
+  const activeVideoCategory = ref<'all' | 'movie' | 'series'>(initialState.activeVideoCategory)
   const activeLibraryId = ref<number | null>(null)
   const searchQuery = ref('')
-  const selectedTagFilters = ref<string[]>([])
-  const ratingFilter = ref<RatingFilter>('all')
-  const clearedFilter = ref<ClearedFilter>('all')
-  const reviewFilter = ref<ReviewFilter>('all')
-  const untaggedOnly = ref(false)
-  const sortBy = ref<SortOption>('updated_desc')
+  const selectedTagFilters = ref<string[]>([...initialState.selectedTagFilters])
+  const ratingFilter = ref<RatingFilter>(initialState.ratingFilter)
+  const clearedFilter = ref<ClearedFilter>(initialState.clearedFilter)
+  const reviewFilter = ref<ReviewFilter>(initialState.reviewFilter)
+  const untaggedOnly = ref(initialState.untaggedOnly)
+  const sortBy = ref<SortOption>(initialState.sortBy)
   const viewMode = ref<'grid' | 'list'>('grid')
+
+  let switchingNav = false
+
+  function isGameRunning(itemId: string): boolean {
+    return runningGameIds.value.includes(itemId)
+  }
+
+  function snapshotCurrentMediaView() {
+    if (switchingNav || activeNav.value === 'settings') return
+    const nav = activeNav.value
+    perMediaState.value = {
+      ...perMediaState.value,
+      [nav]: {
+        sortBy: sortBy.value,
+        ratingFilter: ratingFilter.value,
+        clearedFilter: clearedFilter.value,
+        reviewFilter: reviewFilter.value,
+        untaggedOnly: untaggedOnly.value,
+        selectedTagFilters: [...selectedTagFilters.value],
+        activeVideoCategory: activeVideoCategory.value,
+      },
+    }
+    persistViewPrefs({
+      lastNav: nav,
+      perMedia: perMediaState.value,
+    })
+  }
+
+  watch(
+    [
+      sortBy,
+      ratingFilter,
+      clearedFilter,
+      reviewFilter,
+      untaggedOnly,
+      selectedTagFilters,
+      activeVideoCategory,
+    ],
+    () => snapshotCurrentMediaView(),
+    { deep: true },
+  )
 
   const batchMode = ref(false)
   const batchSelectedIds = ref<string[]>([])
@@ -161,22 +273,34 @@ export const useLibraryStore = defineStore('library', () => {
 
   function switchNav(nav: MediaType | 'settings') {
     const changed = activeNav.value !== nav
+    if (!changed) return
+
+    // Save departing tab state before restoring target tab state
+    if (activeNav.value !== 'settings') {
+      snapshotCurrentMediaView()
+    }
+
+    switchingNav = true
     activeNav.value = nav
     activeLibraryId.value = null
-    if (nav === 'video') {
-      activeVideoCategory.value = 'all'
+    if (nav !== 'settings') {
+      const saved = perMediaState.value[nav] ?? defaultViewStateFor(nav)
+      sortBy.value = saved.sortBy
+      ratingFilter.value = saved.ratingFilter
+      clearedFilter.value = saved.clearedFilter
+      reviewFilter.value = saved.reviewFilter
+      untaggedOnly.value = saved.untaggedOnly
+      selectedTagFilters.value = [...saved.selectedTagFilters]
+      activeVideoCategory.value = saved.activeVideoCategory
+      persistViewPrefs({
+        lastNav: nav,
+        perMedia: perMediaState.value,
+      })
     }
-    if (changed) {
-      clearFilters()
-      if (nav === 'novel') {
-        sortBy.value = 'manual'
-      } else if (sortBy.value === 'manual' || (nav !== 'game' && sortBy.value === 'play_time_desc')) {
-        sortBy.value = 'updated_desc'
-      }
-      batchMode.value = false
-      batchSelectedIds.value = []
-      selectedItemId.value = null
-    }
+    batchMode.value = false
+    batchSelectedIds.value = []
+    selectedItemId.value = null
+    switchingNav = false
   }
 
   function toggleBatchMode(force?: boolean) {
@@ -214,6 +338,15 @@ export const useLibraryStore = defineStore('library', () => {
             target.play_time_sec = play_time_sec
           }
         }).catch(() => {})
+        listen<{ item_id: string; running: boolean }>('game-running-changed', (event) => {
+          const { item_id, running } = event.payload
+          const exists = runningGameIds.value.includes(item_id)
+          if (running && !exists) {
+            runningGameIds.value = [...runningGameIds.value, item_id]
+          } else if (!running && exists) {
+            runningGameIds.value = runningGameIds.value.filter((id) => id !== item_id)
+          }
+        }).catch(() => {})
         listen<{ library_name: string; current: number; total: number }>(
           'scan-progress',
           (event) => {
@@ -224,14 +357,16 @@ export const useLibraryStore = defineStore('library', () => {
           },
         ).catch(() => {})
       }
-      const [env, cfg, libs] = await Promise.all([
+      const [env, cfg, libs, running] = await Promise.all([
         invoke<EnvironmentInfo>('get_env_info'),
         invoke<AppConfig>('get_config'),
         invoke<Library[]>('list_libraries'),
+        invoke<string[]>('get_running_games').catch(() => [] as string[]),
       ])
       envInfo.value = env
       config.value = cfg
       libraries.value = libs
+      runningGameIds.value = running
       await refreshAll()
     } catch (e) {
       showToast(`初始化失败: ${String(e)}`, 'error')
@@ -391,6 +526,11 @@ export const useLibraryStore = defineStore('library', () => {
   async function launchItem(itemId: string) {
     try {
       await invoke('launch_item', { itemId })
+      const target = items.value.find((i) => i.id === itemId)
+      if (target && target.media_type === 'game') {
+        target.last_opened_at = Math.floor(Date.now() / 1000)
+        target.play_count += 1
+      }
     } catch (e) {
       showToast(String(e), 'error')
     }
@@ -1096,6 +1236,8 @@ export const useLibraryStore = defineStore('library', () => {
     libraries,
     items,
     tags,
+    runningGameIds,
+    isGameRunning,
     groupedTags,
     navCounts,
     activeNav,

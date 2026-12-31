@@ -31,6 +31,7 @@ import {
 import StarRating from './StarRating.vue'
 import type { Item, ItemUpdate, Tag, TagNamespace } from '../types'
 import {
+  formatLastPlayed,
   formatPlayTime,
   formatTag,
   getTagCategoriesForMedia,
@@ -56,6 +57,7 @@ const props = defineProps<{
   initialCoverSize?: CoverDimensions | null
   localeEmulatorConfigured: boolean
   suppressed?: boolean
+  isRunning?: boolean
   loadExecutables: (itemId: string) => Promise<string[]>
   loadComicVolumes?: (itemId: string) => Promise<Item[]>
   loadComicFolderVolumes?: (itemId: string) => Promise<string[]>
@@ -370,6 +372,8 @@ watch(
 )
 
 const isNovel = computed(() => props.item.media_type === 'novel')
+const isGame = computed(() => props.item.media_type === 'game')
+const formattedLastPlayed = computed(() => formatLastPlayed(props.item.last_opened_at))
 const visibleTagCategories = computed(() => getTagCategoriesForMedia(props.item.media_type))
 const novelFormatBadge = computed(() => {
   if (!isNovel.value) return null
@@ -1018,7 +1022,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <!-- Large Interactive 5-Star Rating + Read-Only Game Play Time -->
+            <!-- Large Interactive 5-Star Rating -->
             <div class="flex flex-wrap items-center gap-3">
               <StarRating
                 :model-value="item.rating"
@@ -1027,34 +1031,80 @@ onBeforeUnmount(() => {
                 @change="(val) => emit('setRating', item.id, val)"
               />
 
-              <template v-if="item.media_type === 'game'">
-                <span class="h-4 w-px bg-ds-hairline" />
-                <span
-                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-ds-hairline bg-ds-inset/70 text-xs text-ds-secondary"
-                >
-                  <Clock class="w-3.5 h-3.5 text-ds-accent" />
-                  <span v-if="formattedPlayTime">已游玩 <strong class="font-mono text-ds-primary">{{ formattedPlayTime }}</strong></span>
-                  <span v-else class="text-ds-muted">未记录游玩时长</span>
-                </span>
-                <button
-                  type="button"
-                  class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium transition"
-                  :class="
-                    item.is_cleared
-                      ? 'border-emerald-800/45 bg-emerald-800/15 text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-600/20 dark:text-emerald-300'
-                      : 'border-ds-hairline bg-ds-inset/70 text-ds-secondary hover:border-emerald-700/45 hover:text-emerald-800 dark:hover:text-emerald-300'
-                  "
-                  :title="item.is_cleared ? '点击取消「已通关」印章' : '点击给游戏卡片盖上「已通关」印章'"
-                  @click="toggleClearedStamp"
-                >
-                  <Check v-if="item.is_cleared" class="w-3.5 h-3.5" />
-                  {{ item.is_cleared ? '已通关' : '标记已通关' }}
-                </button>
-              </template>
+              <button
+                v-if="isGame"
+                type="button"
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium transition"
+                :class="
+                  item.is_cleared
+                    ? 'border-emerald-800/45 bg-emerald-800/15 text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-600/20 dark:text-emerald-300'
+                    : 'border-ds-hairline bg-ds-inset/70 text-ds-secondary hover:border-emerald-700/45 hover:text-emerald-800 dark:hover:text-emerald-300'
+                "
+                :title="item.is_cleared ? '点击取消「已通关」印章' : '点击给游戏卡片盖上「已通关」印章'"
+                @click="toggleClearedStamp"
+              >
+                <Check v-if="item.is_cleared" class="w-3.5 h-3.5" />
+                {{ item.is_cleared ? '已通关' : '标记已通关' }}
+              </button>
             </div>
 
-            <!-- Primary Actions -->
-            <div class="flex flex-wrap items-center gap-2.5 pt-1">
+            <!-- Steam-Style Game Launcher Bar (Play/Running + Play Time + Last Played) -->
+            <div
+              v-if="isGame"
+              class="mt-1 p-2.5 rounded-xl border border-ds-hairline bg-ds-inset/70 backdrop-blur-sm flex flex-wrap items-center gap-3"
+            >
+              <button
+                type="button"
+                class="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg text-sm font-semibold text-white shadow-sm transition min-w-[128px]"
+                :class="
+                  isRunning
+                    ? 'bg-emerald-600 hover:bg-emerald-500 ring-2 ring-emerald-400/35'
+                    : 'bg-ds-accent hover:bg-ds-accent-hover'
+                "
+                :title="isRunning ? '游戏正在运行中（点击可再次唤起启动命令）' : '启动游戏并自动记录游玩时长'"
+                @click="emit('open', item)"
+              >
+                <span v-if="isRunning" class="w-2 h-2 rounded-full bg-emerald-200 animate-pulse" />
+                <Play v-else class="w-4 h-4 fill-current" />
+                {{ isRunning ? '运行中' : '开始游戏' }}
+              </button>
+
+              <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs px-1">
+                <div class="space-y-0.5">
+                  <div class="text-[10px] uppercase tracking-wide text-ds-muted flex items-center gap-1">
+                    <Clock class="w-3 h-3" />
+                    累计游玩
+                  </div>
+                  <div
+                    class="font-mono font-semibold"
+                    :class="isRunning ? 'text-emerald-600 dark:text-emerald-400' : 'text-ds-primary'"
+                  >
+                    {{ formattedPlayTime ?? '尚未游玩' }}
+                  </div>
+                </div>
+
+                <span class="h-6 w-px bg-ds-hairline hidden sm:inline-block" />
+
+                <div class="space-y-0.5">
+                  <div class="text-[10px] uppercase tracking-wide text-ds-muted">上次游玩</div>
+                  <div class="font-medium text-ds-primary">
+                    {{ isRunning ? '正在进行' : (formattedLastPlayed ?? '从未') }}
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                class="ml-auto inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-ds-subtle bg-ds-surface hover:bg-ds-hover text-ds-primary transition"
+                @click="emit('openFolder', item.id)"
+              >
+                <FolderOpen class="w-4 h-4 text-ds-secondary" />
+                打开目录
+              </button>
+            </div>
+
+            <!-- Standard Primary Actions (Non-Game Items) -->
+            <div v-else class="flex flex-wrap items-center gap-2.5 pt-1">
               <button
                 type="button"
                 class="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg text-sm font-semibold bg-ds-accent hover:bg-ds-accent-hover text-white shadow-sm transition"
