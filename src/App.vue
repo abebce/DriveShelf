@@ -184,7 +184,7 @@ function coverAspectClass(type: MediaType): string {
 }
 
 function maxCardTags(type: MediaType): number {
-  return type === 'game' ? 6 : 3
+  return type === 'game' ? 6 : 2
 }
 
 function applyTheme(dark: boolean) {
@@ -1319,20 +1319,28 @@ function isGameCleared(item: Item): boolean {
                     </span>
                   </div>
 
-                  <!-- Clean Card Body: Title + Category-Tinted Tags + 5 Stars (NO Size, NO Review) -->
+                  <!-- Clean Card Body: Fixed-height Title + Fixed-height Tag Row + 5 Stars -->
                   <div class="p-3 flex-1 flex flex-col gap-2">
                     <h3
-                      class="text-[13px] font-medium line-clamp-2 leading-snug text-ds-primary select-text"
+                      class="text-[13px] font-medium line-clamp-2 leading-snug h-[2.75em] text-ds-primary select-text"
                       :title="item.title"
                     >
                       {{ item.title }}
                     </h3>
 
-                    <div v-if="item.tags.length > 0" class="flex flex-wrap items-center gap-1">
+                    <div
+                      class="flex items-center gap-1 overflow-hidden"
+                      :class="
+                        item.media_type === 'game'
+                          ? 'h-[44px] flex-wrap content-start'
+                          : 'h-[20px] flex-nowrap'
+                      "
+                      :title="item.tags.length > 0 ? item.tags.map((t) => t.name).join('、') : undefined"
+                    >
                       <span
                         v-for="t in item.tags.slice(0, maxCardTags(item.media_type))"
                         :key="t.id"
-                        class="inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded border truncate max-w-[120px]"
+                        class="inline-flex items-center gap-1 text-[10px] leading-[14px] font-medium px-1.5 py-0.5 rounded border min-w-0 max-w-[108px]"
                         :class="tagPillClass(t.namespace)"
                       >
                         <span class="w-1 h-1 rounded-full shrink-0" :class="tagDotClass(t.namespace)" />
@@ -1340,7 +1348,7 @@ function isGameCleared(item: Item): boolean {
                       </span>
                       <span
                         v-if="item.tags.length > maxCardTags(item.media_type)"
-                        class="text-[10px] text-ds-muted font-mono whitespace-nowrap px-0.5"
+                        class="text-[10px] leading-[14px] text-ds-muted font-mono whitespace-nowrap shrink-0 px-0.5"
                       >
                         +{{ item.tags.length - maxCardTags(item.media_type) }}
                       </span>
