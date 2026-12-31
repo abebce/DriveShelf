@@ -179,19 +179,41 @@ fn run_bootstrap_if_requested(paths: &portable::AppPaths, conn: &rusqlite::Conne
     true
 }
 
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let paths = portable::AppPaths::resolve().expect("无法初始化便携路径");
-    let _ = db::backup_db(&paths, 5);
-    let conn = db::open_db(&paths.db_path).expect("无法打开 SQLite 数据库");
 
-    if run_bootstrap_if_requested(&paths, &conn) {
+    if std::env::args().any(|a| a == "--bootstrap") {
+        let _ = db::backup_db(&paths, 5);
+        let conn = db::open_db(&paths.db_path).expect("无法打开 SQLite 数据库");
+        run_bootstrap_if_requested(&paths, &conn);
         return;
     }
 
     tauri::Builder::default()
+        // 单实例插件必须最先注册：二次启动时仅唤醒已有主窗口并立即退出，不重复备份或打开数据库
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
+            let _ = db::backup_db(&paths, 5);
+            let conn = db::open_db(&paths.db_path).expect("无法打开 SQLite 数据库");
+            app.manage(AppState {
+                paths,
+                conn: Mutex::new(conn),
+                comic_cache: Mutex::new(ComicCache::default()),
+                novel_cache: Mutex::new(NovelCache::default()),
+            });
+
             let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 DriveShelf", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
@@ -201,13 +223,7 @@ pub fn run() {
                 .tooltip("DriveShelf")
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
-                    }
+                    "show" => show_main_window(app),
                     "quit" => {
                         app.exit(0);
                     }
@@ -220,12 +236,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        let app = tray.app_handle();
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
+                        show_main_window(tray.app_handle());
                     }
                 });
 
@@ -250,12 +261,6 @@ pub fn run() {
                     }
                 }
             }
-        })
-        .manage(AppState {
-            paths,
-            conn: Mutex::new(conn),
-            comic_cache: Mutex::new(ComicCache::default()),
-            novel_cache: Mutex::new(NovelCache::default()),
         })
         .register_uri_scheme_protocol("comic", |ctx, request| {
             let state = ctx.app_handle().state::<AppState>();
