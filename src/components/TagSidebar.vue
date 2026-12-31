@@ -722,11 +722,11 @@ function confirmDelete() {
         <div class="w-full max-w-sm rounded-xl border border-ds-subtle bg-ds-surface shadow-2xl p-5 space-y-4">
           <h3 class="text-sm font-semibold text-ds-primary">确认删除标签？</h3>
           <p class="text-xs text-ds-secondary leading-relaxed">
-            将删除「<span class="font-semibold text-ds-primary">{{ deleteModal.name }}</span>」并从所有关联资源中移除
+            将仅在当前分类下删除「<span class="font-semibold text-ds-primary">{{ deleteModal.name }}</span>」并从本分类关联资源中移除
             <template v-if="deleteModal.count > 0">
-              （当前分区 <span class="font-mono font-semibold text-ds-primary">{{ deleteModal.count }}</span> 项）
+              （共 <span class="font-mono font-semibold text-ds-primary">{{ deleteModal.count }}</span> 项）
             </template>
-            ，同时同步更新侧边文件。此操作不可撤销。
+            ，不影响其他分类的同名标签，同时同步更新侧边文件。此操作不可撤销。
           </p>
           <div class="flex justify-end gap-2 pt-1">
             <button

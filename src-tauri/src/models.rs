@@ -50,6 +50,8 @@ pub struct Library {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tag {
     pub id: i64,
+    #[serde(default)]
+    pub media_type: String,
     pub namespace: String,
     pub name: String,
     pub count: i64,

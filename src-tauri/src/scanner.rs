@@ -2077,7 +2077,7 @@ fn auto_cleanup_library_items(
                         .iter()
                         .any(|t| t.namespace == "circle" && t.name.eq_ignore_ascii_case(author));
                     if !ch_has {
-                        let tag = db::create_tag(conn, &format!("circle:{author}"))?;
+                        let tag = db::create_tag(conn, &ch.media_type, &format!("circle:{author}"))?;
                         let inserted = conn
                             .execute(
                                 "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
@@ -2090,7 +2090,7 @@ fn auto_cleanup_library_items(
                         }
                     }
                     if !has_circle {
-                        let tag = db::create_tag(conn, &format!("circle:{author}"))?;
+                        let tag = db::create_tag(conn, &it.media_type, &format!("circle:{author}"))?;
                         let inserted = conn
                             .execute(
                                 "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
@@ -2233,7 +2233,7 @@ fn auto_cleanup_library_items(
             .filter(|s| !s.is_empty())
         {
             let raw_tag = format!("circle:{circle}");
-            let tag = db::create_tag(conn, &raw_tag)?;
+            let tag = db::create_tag(conn, &it.media_type, &raw_tag)?;
             let inserted = conn
                 .execute(
                     "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
@@ -2406,6 +2406,7 @@ mod tests {
         item.title = "性行為実習っ! (1 - 2.8) 合集".into();
         item.tags = vec![crate::models::Tag {
             id: 1,
+            media_type: "comic".into(),
             namespace: "circle".into(),
             name: "坂井".into(),
             count: 1,
@@ -2591,6 +2592,7 @@ mod tests {
                 .map(|c| {
                     vec![crate::models::Tag {
                         id: 1,
+                        media_type: "comic".into(),
                         namespace: "circle".into(),
                         name: c.into(),
                         count: 1,

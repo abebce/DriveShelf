@@ -440,9 +440,13 @@ pub fn list_tags(state: State<'_, AppState>, media_type: Option<String>) -> Resu
 }
 
 #[tauri::command]
-pub fn create_tag(state: State<'_, AppState>, raw_tag: String) -> Result<Tag, String> {
+pub fn create_tag(
+    state: State<'_, AppState>,
+    media_type: String,
+    raw_tag: String,
+) -> Result<Tag, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    db::create_tag(&conn, &raw_tag)
+    db::create_tag(&conn, &media_type, &raw_tag)
 }
 
 pub fn sync_items_sidecar(conn: &Connection, paths: &AppPaths, item_ids: &[String]) {
@@ -497,11 +501,12 @@ pub fn delete_tag(state: State<'_, AppState>, tag_id: i64) -> Result<(), String>
 #[tauri::command]
 pub fn reorder_tags(
     state: State<'_, AppState>,
+    media_type: String,
     namespace: String,
     tag_ids: Vec<i64>,
 ) -> Result<(), String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    db::reorder_tags(&conn, &namespace, &tag_ids)
+    db::reorder_tags(&conn, &media_type, &namespace, &tag_ids)
 }
 
 #[tauri::command]
@@ -2097,8 +2102,8 @@ mod tests {
         .unwrap();
 
         // 打两个标签并同步侧边文件
-        let tag_a = db::create_tag(&conn, "circle:OldCircle").unwrap();
-        let _tag_b = db::create_tag(&conn, "纯爱").unwrap();
+        let tag_a = db::create_tag(&conn, "game", "circle:OldCircle").unwrap();
+        let _tag_b = db::create_tag(&conn, "game", "纯爱").unwrap();
         db::set_item_tags(&conn, "g-1", &["circle:OldCircle".into(), "纯爱".into()]).unwrap();
         sync_items_sidecar(&conn, &paths, &["g-1".to_string()]);
 

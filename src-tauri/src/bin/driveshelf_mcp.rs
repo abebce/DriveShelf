@@ -275,7 +275,7 @@ impl McpServer {
         let mut series = Vec::new();
         let mut normal = Vec::new();
         for t in tags {
-            let entry = json!({ "id": t.id, "name": t.name, "count": t.count });
+            let entry = json!({ "id": t.id, "media_type": t.media_type, "name": t.name, "count": t.count });
             match t.namespace.as_str() {
                 "circle" => circles.push(entry),
                 "series" => series.push(entry),
@@ -428,7 +428,8 @@ impl McpServer {
         match action.as_str() {
             "create" => {
                 let raw = req_str(args, "tag")?;
-                let created = db::create_tag(&self.conn, &raw)?;
+                let mt = opt_str(args, "media_type").unwrap_or_else(|| "game".to_string());
+                let created = db::create_tag(&self.conn, &mt, &raw)?;
                 Ok(json!({ "action": "create", "tag": created }))
             }
             "rename" => {
@@ -659,12 +660,13 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "driveshelf_manage_tag",
-            "description": "管理标签：create(新建)、rename(重命名)、merge(合并重复标签)、delete(删除标签)，并同步受影响条目的侧边文件。",
+            "description": "管理标签：create(新建，可指定 media_type，按分类严格隔离)、rename(重命名)、merge(同分类合并重复标签)、delete(仅删除所属分类的标签)，并同步受影响条目的侧边文件。",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "action": { "type": "string", "enum": ["create", "rename", "merge", "delete"] },
+                    "media_type": { "type": "string", "enum": ["game", "comic", "novel", "video", "audio"] },
                     "tag": { "type": "string" },
                     "tag_id": { "type": "integer" },
                     "new_name": { "type": "string" },
@@ -834,8 +836,8 @@ mod tests {
         assert_eq!(listed["items"][0]["id"], "g1");
 
         // 7. manage_tag merge
-        let t1 = db::create_tag(&server.conn, "rpg").unwrap();
-        let t2 = db::create_tag(&server.conn, "传统RPG").unwrap();
+        let t1 = db::create_tag(&server.conn, "game", "rpg").unwrap();
+        let t2 = db::create_tag(&server.conn, "game", "传统RPG").unwrap();
         if t1.id != t2.id {
             let mg = server
                 .tool_manage_tag(&json!({ "action": "merge", "source_tag_id": t1.id, "target_tag_id": t2.id }))

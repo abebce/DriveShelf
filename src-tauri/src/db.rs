@@ -102,10 +102,11 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
 
         CREATE TABLE IF NOT EXISTS tags (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            media_type TEXT NOT NULL DEFAULT 'game' CHECK (media_type IN ('game','comic','video','audio','novel')),
             namespace  TEXT NOT NULL DEFAULT 'tag',
             name       TEXT NOT NULL,
             sort_order INTEGER NOT NULL DEFAULT 0,
-            UNIQUE(namespace, name)
+            UNIQUE(media_type, namespace, name)
         );
 
         CREATE TABLE IF NOT EXISTS item_tags (
@@ -223,6 +224,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
 
     migrate_media_type_check_constraint(conn)?;
     migrate_tag_namespaces_and_order(conn)?;
+    migrate_tags_media_type_isolation(conn)?;
     migrate_comic_collection_columns(conn)?;
     Ok(())
 }
@@ -450,7 +452,44 @@ pub fn normalize_tag_namespace(ns: &str) -> &'static str {
     parse_known_namespace(ns).unwrap_or("tag")
 }
 
+pub fn validate_media_type(mt: &str) -> Result<&'static str, String> {
+    match mt.trim().to_lowercase().as_str() {
+        "game" => Ok("game"),
+        "comic" => Ok("comic"),
+        "video" => Ok("video"),
+        "audio" => Ok("audio"),
+        "novel" => Ok("novel"),
+        other => Err(format!("不支持的资源分类: {other}")),
+    }
+}
+
+fn tags_has_media_type_column(conn: &Connection) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(tags)")
+        .map_err(|e| e.to_string())?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?;
+    for col in cols.filter_map(|c| c.ok()) {
+        if col == "media_type" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn migrate_tag_namespaces_and_order(conn: &Connection) -> Result<(), String> {
+    let has_mt = tags_has_media_type_column(conn)?;
+    // 若已升级到按 media_type 隔离的标签表，直接跳过旧表归并（避免跨分类误合并）
+    if has_mt {
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tags_mt_ns_name ON tags(media_type, namespace, name)",
+            [],
+        )
+        .map_err(|e| format!("创建 idx_tags_mt_ns_name 索引失败: {e}"))?;
+        return Ok(());
+    }
+
     // 1. 归并旧分类（如 artist -> circle，genre/cv -> tag），冲突时安全合并关联关系
     let legacy_tags: Vec<(i64, String, String)> = {
         let mut stmt = conn
@@ -526,6 +565,167 @@ fn migrate_tag_namespaces_and_order(conn: &Connection) -> Result<(), String> {
         }
     }
 
+    Ok(())
+}
+
+/// 将全局共享的旧版 `tags` 表无损迁移为按 `media_type` 严格隔离的标签表：
+/// - 同一标签名在不同分类（如 game 与 comic）中拆分为独立行，删改互不影响；
+/// - 若某个标签同时关联多个分类的资源（如 NTR / 后宫），自动按分类拆分并保留全部关联；
+/// - 未关联任何资源的孤立标签保留在 `'game'` 分类下，不丢失。
+fn migrate_tags_media_type_isolation(conn: &Connection) -> Result<(), String> {
+    if tags_has_media_type_column(conn)? {
+        return Ok(());
+    }
+
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")
+        .map_err(|e| format!("关闭外键检查以迁移 tags 表失败: {e}"))?;
+
+    let migration_res: Result<(), String> = (|| {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("开启 tags 隔离迁移事务失败: {e}"))?;
+
+        tx.execute_batch(
+            "CREATE TABLE tags_new (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                media_type TEXT NOT NULL DEFAULT 'game' CHECK (media_type IN ('game','comic','video','audio','novel')),
+                namespace  TEXT NOT NULL DEFAULT 'tag',
+                name       TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(media_type, namespace, name)
+            );
+            CREATE TABLE item_tags_new (
+                item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                tag_id  INTEGER NOT NULL REFERENCES tags_new(id) ON DELETE CASCADE,
+                PRIMARY KEY (item_id, tag_id)
+            );",
+        )
+        .map_err(|e| format!("创建新版 tags_new 表失败: {e}"))?;
+
+        let old_tags: Vec<(i64, String, String, i64)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, namespace, name, sort_order FROM tags ORDER BY id ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+
+        for (old_id, old_ns, name, sort_order) in old_tags {
+            let norm_ns = normalize_tag_namespace(&old_ns);
+            let linked_mts: Vec<String> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT DISTINCT i.media_type
+                         FROM item_tags it
+                         JOIN items i ON i.id = it.item_id
+                         WHERE it.tag_id = ?1
+                         ORDER BY i.media_type ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![old_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+            };
+
+            if linked_mts.is_empty() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO tags_new (media_type, namespace, name, sort_order)
+                     VALUES ('game', ?1, ?2, ?3)",
+                    params![norm_ns, name, sort_order],
+                )
+                .map_err(|e| format!("迁移孤立标签失败: {e}"))?;
+                continue;
+            }
+
+            for raw_mt in linked_mts {
+                let Ok(mt) = validate_media_type(&raw_mt) else {
+                    continue;
+                };
+                tx.execute(
+                    "INSERT OR IGNORE INTO tags_new (media_type, namespace, name, sort_order)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![mt, norm_ns, name, sort_order],
+                )
+                .map_err(|e| format!("拆分迁移标签失败: {e}"))?;
+                let new_tag_id: i64 = tx
+                    .query_row(
+                        "SELECT id FROM tags_new WHERE media_type = ?1 AND namespace = ?2 AND name = ?3 COLLATE NOCASE",
+                        params![mt, norm_ns, name],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| format!("查询迁移后标签 ID 失败: {e}"))?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO item_tags_new (item_id, tag_id)
+                     SELECT it.item_id, ?2
+                     FROM item_tags it
+                     JOIN items i ON i.id = it.item_id
+                     WHERE it.tag_id = ?1 AND i.media_type = ?3",
+                    params![old_id, new_tag_id, mt],
+                )
+                .map_err(|e| format!("迁移标签关联失败: {e}"))?;
+            }
+        }
+
+        // 在各 (media_type, namespace) 内重新紧凑编号 sort_order，保持原相对顺序
+        let groups: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT DISTINCT media_type, namespace FROM tags_new")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        for (mt, ns) in groups {
+            let ids: Vec<i64> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id FROM tags_new
+                         WHERE media_type = ?1 AND namespace = ?2
+                         ORDER BY CASE WHEN sort_order <= 0 THEN 1 ELSE 0 END ASC, sort_order ASC, id ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![mt, ns], |r| r.get(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+            };
+            for (idx, tid) in ids.into_iter().enumerate() {
+                tx.execute(
+                    "UPDATE tags_new SET sort_order = ?1 WHERE id = ?2",
+                    params![(idx as i64) + 1, tid],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        tx.execute_batch(
+            "DROP TABLE item_tags;
+             DROP TABLE tags;
+             ALTER TABLE tags_new RENAME TO tags;
+             ALTER TABLE item_tags_new RENAME TO item_tags;
+             CREATE INDEX IF NOT EXISTS idx_tags_ns_name ON tags(namespace, name);
+             CREATE INDEX IF NOT EXISTS idx_tags_mt_ns_name ON tags(media_type, namespace, name);",
+        )
+        .map_err(|e| format!("替换新版 tags 表失败: {e}"))?;
+
+        tx.commit().map_err(|e| format!("提交 tags 隔离迁移事务失败: {e}"))?;
+        Ok(())
+    })();
+
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    migration_res?;
+
+    let fk_err: Option<String> = conn
+        .query_row("PRAGMA foreign_key_check", [], |r| r.get::<_, String>(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(tbl) = fk_err {
+        return Err(format!("tags 迁移后外键校验失败: {tbl}"));
+    }
     Ok(())
 }
 
@@ -642,12 +842,22 @@ pub fn parse_tag_str(raw: &str) -> Option<(String, String)> {
     Some(("tag".to_string(), trimmed.to_string()))
 }
 
-fn ensure_tag_id(conn: &Connection, ns: &str, name: &str) -> Result<i64, String> {
+fn get_item_media_type(conn: &Connection, item_id: &str) -> Result<String, String> {
+    conn.query_row(
+        "SELECT media_type FROM items WHERE id = ?1",
+        params![item_id],
+        |r| r.get(0),
+    )
+    .map_err(|e| format!("未找到条目 {item_id}: {e}"))
+}
+
+fn ensure_tag_id(conn: &Connection, media_type: &str, ns: &str, name: &str) -> Result<i64, String> {
+    let mt = validate_media_type(media_type)?;
     let norm_ns = normalize_tag_namespace(ns);
     if let Some(id) = conn
         .query_row(
-            "SELECT id FROM tags WHERE namespace = ?1 AND name = ?2 COLLATE NOCASE",
-            params![norm_ns, name],
+            "SELECT id FROM tags WHERE media_type = ?1 AND namespace = ?2 AND name = ?3 COLLATE NOCASE",
+            params![mt, norm_ns, name],
             |r| r.get::<_, i64>(0),
         )
         .optional()
@@ -657,32 +867,33 @@ fn ensure_tag_id(conn: &Connection, ns: &str, name: &str) -> Result<i64, String>
     }
     let next_order: i64 = conn
         .query_row(
-            "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM tags WHERE namespace = ?1",
-            params![norm_ns],
+            "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM tags WHERE media_type = ?1 AND namespace = ?2",
+            params![mt, norm_ns],
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
     conn.execute(
-        "INSERT OR IGNORE INTO tags (namespace, name, sort_order) VALUES (?1, ?2, ?3)",
-        params![norm_ns, name, next_order],
+        "INSERT OR IGNORE INTO tags (media_type, namespace, name, sort_order) VALUES (?1, ?2, ?3, ?4)",
+        params![mt, norm_ns, name, next_order],
     )
     .map_err(|e| format!("创建标签失败: {e}"))?;
     conn.query_row(
-        "SELECT id FROM tags WHERE namespace = ?1 AND name = ?2 COLLATE NOCASE",
-        params![norm_ns, name],
+        "SELECT id FROM tags WHERE media_type = ?1 AND namespace = ?2 AND name = ?3 COLLATE NOCASE",
+        params![mt, norm_ns, name],
         |r| r.get(0),
     )
     .map_err(|e| e.to_string())
 }
 
 pub fn set_item_tags(conn: &Connection, item_id: &str, raw_tags: &[String]) -> Result<(), String> {
+    let media_type = get_item_media_type(conn, item_id)?;
     conn.execute("DELETE FROM item_tags WHERE item_id = ?1", params![item_id])
         .map_err(|e| e.to_string())?;
     for raw in raw_tags {
         let Some((ns, name)) = parse_tag_str(raw) else {
             continue;
         };
-        let tag_id = ensure_tag_id(conn, &ns, &name)?;
+        let tag_id = ensure_tag_id(conn, &media_type, &ns, &name)?;
         conn.execute(
             "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
             params![item_id, tag_id],
@@ -695,7 +906,7 @@ pub fn set_item_tags(conn: &Connection, item_id: &str, raw_tags: &[String]) -> R
 pub fn get_item_tags(conn: &Connection, item_id: &str) -> Result<Vec<Tag>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT t.id, t.namespace, t.name, t.sort_order
+            "SELECT t.id, t.media_type, t.namespace, t.name, t.sort_order
              FROM tags t
              JOIN item_tags it ON it.tag_id = t.id
              WHERE it.item_id = ?1
@@ -707,36 +918,40 @@ pub fn get_item_tags(conn: &Connection, item_id: &str) -> Result<Vec<Tag>, Strin
         .query_map(params![item_id], |r| {
             Ok(Tag {
                 id: r.get(0)?,
-                namespace: r.get(1)?,
-                name: r.get(2)?,
+                media_type: r.get(1)?,
+                namespace: r.get(2)?,
+                name: r.get(3)?,
                 count: 1,
-                sort_order: r.get(3)?,
+                sort_order: r.get(4)?,
             })
         })
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
-pub fn create_tag(conn: &Connection, raw: &str) -> Result<Tag, String> {
+pub fn create_tag(conn: &Connection, media_type: &str, raw: &str) -> Result<Tag, String> {
+    let mt = validate_media_type(media_type)?;
     let (ns, name) = parse_tag_str(raw).ok_or_else(|| "标签不能为空".to_string())?;
-    let tag_id = ensure_tag_id(conn, &ns, &name)?;
+    let tag_id = ensure_tag_id(conn, mt, &ns, &name)?;
     get_tag_by_id(conn, tag_id)
 }
 
 fn get_tag_by_id(conn: &Connection, tag_id: i64) -> Result<Tag, String> {
     conn.query_row(
-        "SELECT t.id, t.namespace, t.name,
-                (SELECT COUNT(*) FROM item_tags it JOIN items i ON i.id = it.item_id WHERE it.tag_id = t.id AND i.missing = 0),
+        "SELECT t.id, t.media_type, t.namespace, t.name,
+                (SELECT COUNT(*) FROM item_tags it JOIN items i ON i.id = it.item_id
+                 WHERE it.tag_id = t.id AND i.missing = 0 AND i.parent_id IS NULL AND i.media_type = t.media_type),
                 t.sort_order
          FROM tags t WHERE t.id = ?1",
         params![tag_id],
         |r| {
             Ok(Tag {
                 id: r.get(0)?,
-                namespace: r.get(1)?,
-                name: r.get(2)?,
-                count: r.get(3)?,
-                sort_order: r.get(4)?,
+                media_type: r.get(1)?,
+                namespace: r.get(2)?,
+                name: r.get(3)?,
+                count: r.get(4)?,
+                sort_order: r.get(5)?,
             })
         },
     )
@@ -759,21 +974,21 @@ pub fn rename_tag(conn: &Connection, tag_id: i64, raw_new: &str) -> Result<(Tag,
 
     let conflict: Option<i64> = conn
         .query_row(
-            "SELECT id FROM tags WHERE namespace = ?1 AND name = ?2 COLLATE NOCASE AND id != ?3",
-            params![new_ns, new_name, tag_id],
+            "SELECT id FROM tags WHERE media_type = ?1 AND namespace = ?2 AND name = ?3 COLLATE NOCASE AND id != ?4",
+            params![old_tag.media_type, new_ns, new_name, tag_id],
             |r| r.get(0),
         )
         .optional()
         .map_err(|e| e.to_string())?;
     if conflict.is_some() {
-        return Err("已存在同名标签，如需将两个标签合并，请使用「合并」功能".to_string());
+        return Err("当前分类下已存在同名标签，如需将两个标签合并，请使用「合并」功能".to_string());
     }
 
     let affected_items = get_item_ids_for_tag(conn, tag_id)?;
     let new_sort_order = if old_tag.namespace != new_ns {
         conn.query_row(
-            "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM tags WHERE namespace = ?1",
-            params![new_ns],
+            "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM tags WHERE media_type = ?1 AND namespace = ?2",
+            params![old_tag.media_type, new_ns],
             |r| r.get::<_, i64>(0),
         )
         .map_err(|e| e.to_string())?
@@ -808,8 +1023,11 @@ pub fn merge_tags(
     if source_tag_id == target_tag_id {
         return Err("不能将标签合并到自身".to_string());
     }
-    let _src = get_tag_by_id(conn, source_tag_id)?;
-    let _dst = get_tag_by_id(conn, target_tag_id)?;
+    let src = get_tag_by_id(conn, source_tag_id)?;
+    let dst = get_tag_by_id(conn, target_tag_id)?;
+    if src.media_type != dst.media_type {
+        return Err("不能跨分类合并标签".to_string());
+    }
     let affected_items = get_item_ids_for_tag(conn, source_tag_id)?;
 
     let tx = conn
@@ -853,15 +1071,23 @@ pub fn delete_tag(conn: &Connection, tag_id: i64) -> Result<Vec<String>, String>
     Ok(affected_items)
 }
 
-/// 仅在指定分类（circle / series / tag）内重排 Tag 顺序并持久化，严格禁止跨分类修改。
-pub fn reorder_tags(conn: &Connection, namespace: &str, ordered_ids: &[i64]) -> Result<(), String> {
+/// 仅在指定分类（media_type + circle / series / tag）内重排 Tag 顺序并持久化，严格禁止跨分类修改。
+pub fn reorder_tags(
+    conn: &Connection,
+    media_type: &str,
+    namespace: &str,
+    ordered_ids: &[i64],
+) -> Result<(), String> {
+    let mt = validate_media_type(media_type)?;
     let norm_ns = normalize_tag_namespace(namespace);
     let existing_ids: Vec<i64> = {
         let mut stmt = conn
-            .prepare("SELECT id FROM tags WHERE namespace = ?1 ORDER BY sort_order ASC, id ASC")
+            .prepare(
+                "SELECT id FROM tags WHERE media_type = ?1 AND namespace = ?2 ORDER BY sort_order ASC, id ASC",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![norm_ns], |r| r.get(0))
+            .query_map(params![mt, norm_ns], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
     };
@@ -886,8 +1112,8 @@ pub fn reorder_tags(conn: &Connection, namespace: &str, ordered_ids: &[i64]) -> 
         .map_err(|e| format!("开启排序事务失败: {e}"))?;
     for (idx, tag_id) in final_order.into_iter().enumerate() {
         tx.execute(
-            "UPDATE tags SET sort_order = ?1 WHERE id = ?2 AND namespace = ?3",
-            params![(idx as i64) + 1, tag_id, norm_ns],
+            "UPDATE tags SET sort_order = ?1 WHERE id = ?2 AND media_type = ?3 AND namespace = ?4",
+            params![(idx as i64) + 1, tag_id, mt, norm_ns],
         )
         .map_err(|e| format!("保存标签排序失败: {e}"))?;
     }
@@ -907,14 +1133,25 @@ pub fn batch_update_item_tags(
     let (ns, name) = parse_tag_str(raw_tag).ok_or_else(|| "标签不能为空".to_string())?;
     let now = now_unix();
     let mut updated_ids = Vec::new();
+    let mut tag_id_cache: std::collections::HashMap<String, Option<i64>> =
+        std::collections::HashMap::new();
 
     match mode {
         "add" => {
-            let tag_id = ensure_tag_id(conn, &ns, &name)?;
             let tx = conn
                 .unchecked_transaction()
                 .map_err(|e| format!("开启批量事务失败: {e}"))?;
             for item_id in item_ids {
+                let Ok(mt) = get_item_media_type(&tx, item_id) else {
+                    continue;
+                };
+                let tag_id = if let Some(Some(id)) = tag_id_cache.get(&mt) {
+                    *id
+                } else {
+                    let id = ensure_tag_id(&tx, &mt, &ns, &name)?;
+                    tag_id_cache.insert(mt, Some(id));
+                    id
+                };
                 let inserted = tx
                     .execute(
                         "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
@@ -933,19 +1170,28 @@ pub fn batch_update_item_tags(
             tx.commit().map_err(|e| format!("提交批量添加失败: {e}"))?;
         }
         "remove" => {
-            let tag_id: Option<i64> = conn
-                .query_row(
-                    "SELECT id FROM tags WHERE namespace = ?1 AND name = ?2 COLLATE NOCASE",
-                    params![ns, name],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
-            if let Some(tid) = tag_id {
-                let tx = conn
-                    .unchecked_transaction()
-                    .map_err(|e| format!("开启批量事务失败: {e}"))?;
-                for item_id in item_ids {
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| format!("开启批量事务失败: {e}"))?;
+            for item_id in item_ids {
+                let Ok(mt) = get_item_media_type(&tx, item_id) else {
+                    continue;
+                };
+                let tid_opt = if let Some(cached) = tag_id_cache.get(&mt) {
+                    *cached
+                } else {
+                    let found: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM tags WHERE media_type = ?1 AND namespace = ?2 AND name = ?3 COLLATE NOCASE",
+                            params![mt, ns, name],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?;
+                    tag_id_cache.insert(mt, found);
+                    found
+                };
+                if let Some(tid) = tid_opt {
                     let deleted = tx
                         .execute(
                             "DELETE FROM item_tags WHERE item_id = ?1 AND tag_id = ?2",
@@ -961,8 +1207,8 @@ pub fn batch_update_item_tags(
                         updated_ids.push(item_id.clone());
                     }
                 }
-                tx.commit().map_err(|e| format!("提交批量移除失败: {e}"))?;
             }
+            tx.commit().map_err(|e| format!("提交批量移除失败: {e}"))?;
         }
         other => return Err(format!("不支持的批量操作模式: {other}")),
     }
@@ -976,7 +1222,8 @@ pub fn toggle_item_tag(
     item_id: &str,
     raw_tag: &str,
 ) -> Result<Item, String> {
-    let tag = create_tag(conn, raw_tag)?;
+    let media_type = get_item_media_type(conn, item_id)?;
+    let tag = create_tag(conn, &media_type, raw_tag)?;
     let exists: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM item_tags WHERE item_id = ?1 AND tag_id = ?2",
@@ -1007,37 +1254,39 @@ pub fn toggle_item_tag(
 }
 
 pub fn list_tags(conn: &Connection, media_type: Option<&str>) -> Result<Vec<Tag>, String> {
-    // 使用 LEFT JOIN，确保用户手动新建但尚未关联资源的自定义 tag 也会显示在 Tag 目录里
+    // 标签按 media_type 严格隔离：切换分区时只展示该分区自己的标签（含尚未关联资源的自建空标签）
     let sql = if media_type.is_some() {
-        "SELECT t.id, t.namespace, t.name,
-                COUNT(CASE WHEN i.missing = 0 AND i.parent_id IS NULL AND i.media_type = ?1 THEN 1 END) as cnt,
+        "SELECT t.id, t.media_type, t.namespace, t.name,
+                COUNT(CASE WHEN i.missing = 0 AND i.parent_id IS NULL AND i.media_type = t.media_type THEN 1 END) as cnt,
                 t.sort_order
          FROM tags t
          LEFT JOIN item_tags it ON it.tag_id = t.id
          LEFT JOIN items i ON i.id = it.item_id
+         WHERE t.media_type = ?1
          GROUP BY t.id
-         HAVING cnt > 0 OR (SELECT COUNT(*) FROM item_tags it2 WHERE it2.tag_id = t.id) = 0
          ORDER BY CASE t.namespace WHEN 'circle' THEN 0 WHEN 'series' THEN 1 ELSE 2 END,
                   t.sort_order ASC, t.id ASC"
     } else {
-        "SELECT t.id, t.namespace, t.name,
-                COUNT(CASE WHEN i.missing = 0 AND i.parent_id IS NULL THEN 1 END) as cnt,
+        "SELECT t.id, t.media_type, t.namespace, t.name,
+                COUNT(CASE WHEN i.missing = 0 AND i.parent_id IS NULL AND i.media_type = t.media_type THEN 1 END) as cnt,
                 t.sort_order
          FROM tags t
          LEFT JOIN item_tags it ON it.tag_id = t.id
          LEFT JOIN items i ON i.id = it.item_id
          GROUP BY t.id
-         ORDER BY CASE t.namespace WHEN 'circle' THEN 0 WHEN 'series' THEN 1 ELSE 2 END,
+         ORDER BY t.media_type ASC,
+                  CASE t.namespace WHEN 'circle' THEN 0 WHEN 'series' THEN 1 ELSE 2 END,
                   t.sort_order ASC, t.id ASC"
     };
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     let map_tag = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Tag> {
         Ok(Tag {
             id: r.get(0)?,
-            namespace: r.get(1)?,
-            name: r.get(2)?,
-            count: r.get(3)?,
-            sort_order: r.get(4)?,
+            media_type: r.get(1)?,
+            namespace: r.get(2)?,
+            name: r.get(3)?,
+            count: r.get(4)?,
+            sort_order: r.get(5)?,
         })
     };
     let rows = if let Some(mt) = media_type {
@@ -1154,7 +1403,7 @@ pub fn query_items(
                 "EXISTS (
                     SELECT 1 FROM item_tags it
                     JOIN tags t ON t.id = it.tag_id
-                    WHERE it.item_id = i.id AND t.namespace = ? AND t.name = ? COLLATE NOCASE
+                    WHERE it.item_id = i.id AND t.media_type = i.media_type AND t.namespace = ? AND t.name = ? COLLATE NOCASE
                 )"
                 .to_string(),
             );
@@ -1266,7 +1515,7 @@ fn batch_load_item_tags(conn: &Connection, items: &mut [Item]) -> Result<(), Str
         .collect();
     let mut stmt = conn
         .prepare(
-            "SELECT it.item_id, t.id, t.namespace, t.name, t.sort_order
+            "SELECT it.item_id, t.id, t.media_type, t.namespace, t.name, t.sort_order
              FROM item_tags it
              JOIN tags t ON t.id = it.tag_id
              ORDER BY CASE t.namespace WHEN 'circle' THEN 0 WHEN 'series' THEN 1 ELSE 2 END,
@@ -1279,10 +1528,11 @@ fn batch_load_item_tags(conn: &Connection, items: &mut [Item]) -> Result<(), Str
                 r.get::<_, String>(0)?,
                 Tag {
                     id: r.get(1)?,
-                    namespace: r.get(2)?,
-                    name: r.get(3)?,
+                    media_type: r.get(2)?,
+                    namespace: r.get(3)?,
+                    name: r.get(4)?,
                     count: 1,
-                    sort_order: r.get(4)?,
+                    sort_order: r.get(5)?,
                 },
             ))
         })
@@ -2308,7 +2558,7 @@ mod tests {
             )
             .unwrap();
             if let Some(c) = circle {
-                let tag_id = ensure_tag_id(&conn, "circle", c).unwrap();
+                let tag_id = ensure_tag_id(&conn, "comic", "circle", c).unwrap();
                 conn.execute(
                     "INSERT INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
                     params![id, tag_id],
@@ -2391,14 +2641,14 @@ mod tests {
         let paths = AppPaths::from_exe_dir(tmp.path()).unwrap();
         let conn = open_db(&paths.db_path).unwrap();
 
-        let c1 = create_tag(&conn, "circle:Alpha").unwrap();
-        let c2 = create_tag(&conn, "circle:Beta").unwrap();
-        let c3 = create_tag(&conn, "circle:Gamma").unwrap();
-        let s1 = create_tag(&conn, "series:SeriesA").unwrap();
-        let t1 = create_tag(&conn, "纯爱").unwrap();
+        let c1 = create_tag(&conn, "game", "circle:Alpha").unwrap();
+        let c2 = create_tag(&conn, "game", "circle:Beta").unwrap();
+        let c3 = create_tag(&conn, "game", "circle:Gamma").unwrap();
+        let s1 = create_tag(&conn, "game", "series:SeriesA").unwrap();
+        let t1 = create_tag(&conn, "game", "纯爱").unwrap();
 
         // 尝试把 series/tag 塞入 circle 排序，必须被严格忽略（不允许跨分类）
-        reorder_tags(&conn, "circle", &[c3.id, s1.id, c1.id, t1.id, c2.id]).unwrap();
+        reorder_tags(&conn, "game", "circle", &[c3.id, s1.id, c1.id, t1.id, c2.id]).unwrap();
 
         let all = list_tags(&conn, None).unwrap();
         let circles: Vec<&str> = all
@@ -2581,9 +2831,9 @@ mod tests {
         }
 
         // artist: 自动归并入 circle 分类
-        let t_src = create_tag(&conn, "artist:シコルスキー大").unwrap();
+        let t_src = create_tag(&conn, "game", "artist:シコルスキー大").unwrap();
         assert_eq!(t_src.namespace, "circle");
-        let t_dst = create_tag(&conn, "circle:シコルスキー大佐").unwrap();
+        let t_dst = create_tag(&conn, "game", "circle:シコルスキー大佐").unwrap();
         set_item_tags(&conn, "g1", &["circle:シコルスキー大".into()]).unwrap();
         set_item_tags(&conn, "g2", &["circle:シコルスキー大佐".into()]).unwrap();
 
@@ -2860,12 +3110,121 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = AppPaths::from_exe_dir(tmp.path()).unwrap();
         let conn = open_db(&paths.db_path).unwrap();
-        let t1 = create_tag(&conn, "circle:DSgame").unwrap();
-        let t2 = create_tag(&conn, "circle:dsgame").unwrap();
+        let t1 = create_tag(&conn, "game", "circle:DSgame").unwrap();
+        let t2 = create_tag(&conn, "game", "circle:dsgame").unwrap();
         assert_eq!(t1.id, t2.id);
 
         let (renamed, _) = rename_tag(&conn, t1.id, "circle:DSGame").unwrap();
         assert_eq!(renamed.name, "DSGame");
+    }
+
+    #[test]
+    fn test_tags_isolated_per_media_type_and_migration_splits_shared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("shared_tags.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE libraries (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name          TEXT NOT NULL,
+                    media_type    TEXT NOT NULL CHECK (media_type IN ('game','comic','video','audio','novel')),
+                    drive_letter  TEXT,
+                    volume_serial TEXT,
+                    rel_root      TEXT NOT NULL,
+                    scan_mode     TEXT NOT NULL DEFAULT 'auto',
+                    enabled       INTEGER NOT NULL DEFAULT 1,
+                    last_scan     INTEGER,
+                    UNIQUE(volume_serial, rel_root)
+                );
+                CREATE TABLE items (
+                    id              TEXT PRIMARY KEY,
+                    library_id      INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+                    media_type      TEXT NOT NULL CHECK (media_type IN ('game','comic','video','audio','novel')),
+                    category        TEXT,
+                    title           TEXT NOT NULL,
+                    sort_title      TEXT,
+                    rel_path        TEXT NOT NULL,
+                    is_archive      INTEGER NOT NULL DEFAULT 0,
+                    archive_group   TEXT,
+                    external_code   TEXT,
+                    file_size       INTEGER NOT NULL DEFAULT 0,
+                    file_count      INTEGER NOT NULL DEFAULT 1,
+                    mtime           INTEGER NOT NULL DEFAULT 0,
+                    cover_rel       TEXT,
+                    cover_crop_json TEXT,
+                    launch_target   TEXT,
+                    launch_args     TEXT,
+                    release_date    TEXT,
+                    rating          REAL,
+                    summary         TEXT,
+                    meta_source     TEXT,
+                    meta_source_id  TEXT,
+                    play_count      INTEGER NOT NULL DEFAULT 0,
+                    last_opened_at  INTEGER,
+                    progress_json   TEXT,
+                    created_at      INTEGER NOT NULL,
+                    updated_at      INTEGER NOT NULL,
+                    missing         INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE tags (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    namespace  TEXT NOT NULL DEFAULT 'tag',
+                    name       TEXT NOT NULL,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(namespace, name)
+                );
+                CREATE TABLE item_tags (
+                    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                    tag_id  INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+                    PRIMARY KEY (item_id, tag_id)
+                );
+                INSERT INTO libraries (id, name, media_type, rel_root) VALUES (1, '游戏', 'game', 'game');
+                INSERT INTO libraries (id, name, media_type, rel_root) VALUES (2, '漫画', 'comic', 'comic');
+                INSERT INTO items (id, library_id, media_type, title, rel_path, created_at, updated_at)
+                    VALUES ('g1', 1, 'game', 'Game1', 'Game1', 1, 1),
+                           ('c1', 2, 'comic', 'Comic1', 'Comic1.zip', 1, 1);
+                INSERT INTO tags (id, namespace, name, sort_order) VALUES (1, 'tag', '姐妹', 1);
+                INSERT INTO tags (id, namespace, name, sort_order) VALUES (2, 'tag', '孤立标签', 2);
+                INSERT INTO item_tags (item_id, tag_id) VALUES ('g1', 1), ('c1', 1);",
+            )
+            .unwrap();
+        }
+
+        let paths = AppPaths::from_exe_dir(tmp.path()).unwrap();
+        let conn = open_db(&db_path).unwrap();
+
+        // 迁移后：game 与 comic 的「姐妹」必须拆为两个独立的 tag 行
+        let game_tags = list_tags(&conn, Some("game")).unwrap();
+        let comic_tags = list_tags(&conn, Some("comic")).unwrap();
+        let g_sis = game_tags.iter().find(|t| t.name == "姐妹").unwrap();
+        let c_sis = comic_tags.iter().find(|t| t.name == "姐妹").unwrap();
+        assert_ne!(g_sis.id, c_sis.id);
+        assert_eq!(g_sis.media_type, "game");
+        assert_eq!(c_sis.media_type, "comic");
+        assert_eq!(g_sis.count, 1);
+        assert_eq!(c_sis.count, 1);
+
+        // 孤立空标签仅出现在所属分区，不污染漫画分区
+        assert!(game_tags.iter().any(|t| t.name == "孤立标签"));
+        assert!(!comic_tags.iter().any(|t| t.name == "孤立标签"));
+
+        // 删除漫画里的「姐妹」，游戏里的「姐妹」及关联必须完好无损
+        delete_tag(&conn, c_sis.id).unwrap();
+        let g1_after = get_item(&conn, &paths, "g1").unwrap();
+        let c1_after = get_item(&conn, &paths, "c1").unwrap();
+        assert_eq!(g1_after.tags.len(), 1);
+        assert_eq!(g1_after.tags[0].name, "姐妹");
+        assert!(c1_after.tags.is_empty());
+
+        // 跨分区合并必须被拒绝
+        let c_new = create_tag(&conn, "comic", "纯爱").unwrap();
+        assert!(merge_tags(&conn, c_new.id, g_sis.id).is_err());
+
+        // 在 comic 中新建空标签不应出现在 game 中
+        let _c_empty = create_tag(&conn, "comic", "仅漫画").unwrap();
+        assert!(!list_tags(&conn, Some("game")).unwrap().iter().any(|t| t.name == "仅漫画"));
+        assert!(list_tags(&conn, Some("comic")).unwrap().iter().any(|t| t.name == "仅漫画"));
     }
 
     #[test]

@@ -16,6 +16,7 @@ export interface Library {
 
 export interface Tag {
   id: number
+  media_type?: MediaType
   namespace: string
   name: string
   count: number

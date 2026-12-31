@@ -955,8 +955,9 @@ export const useLibraryStore = defineStore('library', () => {
   async function createTag(rawTag: string) {
     const clean = rawTag.trim()
     if (!clean) return
+    const mediaType: MediaType = activeNav.value === 'settings' ? 'game' : activeNav.value
     try {
-      const created = await invoke<Tag>('create_tag', { rawTag: clean })
+      const created = await invoke<Tag>('create_tag', { mediaType, rawTag: clean })
       showToast(`已新建「${created.name}」`, 'success')
       await refreshAll()
     } catch (e) {
@@ -1011,7 +1012,7 @@ export const useLibraryStore = defineStore('library', () => {
       await invoke('delete_tag', { tagId })
       const fIdx = selectedTagFilters.value.indexOf(tagLabel)
       if (fIdx >= 0) selectedTagFilters.value.splice(fIdx, 1)
-      showToast('已删除标签并同步侧边文件', 'success')
+      showToast('已从当前分类删除标签（不影响其他分类）', 'success')
       await refreshAll()
     } catch (e) {
       showToast(String(e), 'error')
@@ -1019,6 +1020,7 @@ export const useLibraryStore = defineStore('library', () => {
   }
 
   async function reorderTags(namespace: TagNamespace, orderedTagIds: number[]) {
+    const mediaType: MediaType = activeNav.value === 'settings' ? 'game' : activeNav.value
     // 乐观更新本地顺序，拖拽松手零延迟
     const orderMap = new Map<number, number>()
     orderedTagIds.forEach((id, idx) => orderMap.set(id, idx + 1))
@@ -1029,7 +1031,7 @@ export const useLibraryStore = defineStore('library', () => {
       return t
     })
     try {
-      await invoke('reorder_tags', { namespace, tagIds: orderedTagIds })
+      await invoke('reorder_tags', { mediaType, namespace, tagIds: orderedTagIds })
       // 同步刷新条目的 Tag 展示顺序
       await refreshAll()
     } catch (e) {
