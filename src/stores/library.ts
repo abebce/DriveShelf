@@ -44,6 +44,7 @@ export type RatingFilter = 'all' | '5' | '4' | '3' | '2' | '1' | '4plus' | '3plu
 export type ClearedFilter = 'all' | 'cleared' | 'uncleared'
 export type ReviewFilter = 'all' | 'has_review' | 'no_review'
 export type SortOption =
+  | 'default'
   | 'manual'
   | 'updated_desc'
   | 'created_desc'
@@ -70,15 +71,49 @@ interface SavedViewPrefs {
   perMedia: Partial<Record<MediaType, Partial<PerMediaViewState>>>
 }
 
+const ALLOWED_SORTS_BY_MEDIA: Record<MediaType, ReadonlyArray<SortOption>> = {
+  comic: ['default', 'updated_desc', 'recent_open'],
+  game: ['default', 'updated_desc', 'rating_desc', 'recent_open', 'play_time_desc'],
+  novel: ['manual', 'updated_desc', 'rating_desc', 'recent_open'],
+  video: ['updated_desc', 'rating_desc', 'recent_open'],
+  audio: ['updated_desc', 'rating_desc', 'recent_open'],
+}
+
+function defaultSortFor(mediaType: MediaType): SortOption {
+  if (mediaType === 'comic' || mediaType === 'game') return 'default'
+  if (mediaType === 'novel') return 'manual'
+  return 'updated_desc'
+}
+
+function normalizeSortFor(mediaType: MediaType, raw?: SortOption): SortOption {
+  if (!raw) return defaultSortFor(mediaType)
+  const mapped: SortOption = raw === 'created_desc' ? 'updated_desc' : raw
+  return ALLOWED_SORTS_BY_MEDIA[mediaType].includes(mapped)
+    ? mapped
+    : defaultSortFor(mediaType)
+}
+
 function defaultViewStateFor(mediaType: MediaType): PerMediaViewState {
   return {
-    sortBy: mediaType === 'novel' ? 'manual' : 'updated_desc',
+    sortBy: defaultSortFor(mediaType),
     ratingFilter: 'all',
     clearedFilter: 'all',
     reviewFilter: 'all',
     untaggedOnly: false,
     selectedTagFilters: [],
     activeVideoCategory: 'all',
+  }
+}
+
+function mergeSavedViewState(
+  mediaType: MediaType,
+  saved?: Partial<PerMediaViewState>,
+): PerMediaViewState {
+  const base = defaultViewStateFor(mediaType)
+  return {
+    ...base,
+    ...(saved ?? {}),
+    sortBy: normalizeSortFor(mediaType, saved?.sortBy),
   }
 }
 
@@ -111,16 +146,16 @@ function persistViewPrefs(prefs: SavedViewPrefs) {
 export const useLibraryStore = defineStore('library', () => {
   const savedViewPrefs = loadSavedViewPrefs()
   const initialMedia = savedViewPrefs.lastNav
-  const initialState: PerMediaViewState = {
-    ...defaultViewStateFor(initialMedia),
-    ...(savedViewPrefs.perMedia[initialMedia] ?? {}),
-  }
+  const initialState: PerMediaViewState = mergeSavedViewState(
+    initialMedia,
+    savedViewPrefs.perMedia[initialMedia],
+  )
   const perMediaState = ref<Record<MediaType, PerMediaViewState>>({
-    game: { ...defaultViewStateFor('game'), ...(savedViewPrefs.perMedia.game ?? {}) },
-    comic: { ...defaultViewStateFor('comic'), ...(savedViewPrefs.perMedia.comic ?? {}) },
-    novel: { ...defaultViewStateFor('novel'), ...(savedViewPrefs.perMedia.novel ?? {}) },
-    video: { ...defaultViewStateFor('video'), ...(savedViewPrefs.perMedia.video ?? {}) },
-    audio: { ...defaultViewStateFor('audio'), ...(savedViewPrefs.perMedia.audio ?? {}) },
+    game: mergeSavedViewState('game', savedViewPrefs.perMedia.game),
+    comic: mergeSavedViewState('comic', savedViewPrefs.perMedia.comic),
+    novel: mergeSavedViewState('novel', savedViewPrefs.perMedia.novel),
+    video: mergeSavedViewState('video', savedViewPrefs.perMedia.video),
+    audio: mergeSavedViewState('audio', savedViewPrefs.perMedia.audio),
   })
 
   const envInfo = ref<EnvironmentInfo | null>(null)

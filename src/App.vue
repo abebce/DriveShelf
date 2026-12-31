@@ -669,13 +669,24 @@ function isGameCleared(item: Item): boolean {
               v-model="store.sortBy"
               class="px-2.5 py-1.5 rounded-lg border border-ds-subtle bg-ds-surface text-xs text-ds-primary focus:outline-none focus:border-ds-accent"
             >
-              <option v-if="store.activeNav === 'novel'" value="manual">自定义排序</option>
-              <option value="updated_desc">最近更新</option>
-              <option value="created_desc">最近添加</option>
-              <option value="rating_desc">评分优先</option>
-              <option value="recent_open">最近打开</option>
-              <option v-if="store.activeNav === 'game'" value="play_time_desc">游玩时长</option>
-              <option value="title_asc">标题排序</option>
+              <template v-if="store.activeNav === 'comic'">
+                <option value="default">默认排序（同作者聚拢）</option>
+                <option value="updated_desc">最近更新</option>
+                <option value="recent_open">最近打开</option>
+              </template>
+              <template v-else-if="store.activeNav === 'game'">
+                <option value="default">默认排序（同社团聚拢）</option>
+                <option value="updated_desc">最近更新</option>
+                <option value="rating_desc">评分优先</option>
+                <option value="recent_open">最近打开</option>
+                <option value="play_time_desc">游玩时长</option>
+              </template>
+              <template v-else>
+                <option v-if="store.activeNav === 'novel'" value="manual">自定义排序</option>
+                <option value="updated_desc">最近更新</option>
+                <option value="rating_desc">评分优先</option>
+                <option value="recent_open">最近打开</option>
+              </template>
             </select>
 
             <!-- Batch Multi-Select Toggle -->

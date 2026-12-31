@@ -1170,15 +1170,16 @@ pub fn query_items(
     };
 
     let order_sql = match q.sort_by.as_deref() {
-        Some("manual") => "CASE WHEN i.sort_order > 0 THEN 0 ELSE 1 END ASC, i.sort_order ASC, i.updated_at DESC, i.title COLLATE NOCASE ASC",
+        Some("default") => "CASE WHEN (SELECT MIN(t.name) FROM item_tags it JOIN tags t ON t.id = it.tag_id WHERE it.item_id = i.id AND t.namespace = 'circle') IS NULL THEN 1 ELSE 0 END ASC, LOWER(COALESCE((SELECT MIN(t.name) FROM item_tags it JOIN tags t ON t.id = it.tag_id WHERE it.item_id = i.id AND t.namespace = 'circle'), '')) ASC, i.title COLLATE NOCASE ASC",
+        Some("manual") => "CASE WHEN i.sort_order > 0 THEN 0 ELSE 1 END ASC, i.sort_order ASC, MAX(i.updated_at, i.created_at) DESC, i.title COLLATE NOCASE ASC",
         Some("title_asc") => "i.title COLLATE NOCASE ASC",
         Some("title_desc") => "i.title COLLATE NOCASE DESC",
         Some("size_desc") => "i.file_size DESC",
-        Some("recent_open") => "IFNULL(i.last_opened_at, 0) DESC, i.updated_at DESC",
-        Some("created_desc") => "i.created_at DESC, i.title COLLATE NOCASE ASC",
+        Some("recent_open") => "IFNULL(i.last_opened_at, 0) DESC, MAX(i.updated_at, i.created_at) DESC",
+        Some("created_desc") | Some("updated_desc") => "MAX(i.updated_at, i.created_at) DESC, i.title COLLATE NOCASE ASC",
         Some("rating_desc") => "IFNULL(i.rating, -1) DESC, i.title COLLATE NOCASE ASC",
         Some("play_time_desc") => "i.play_time_sec DESC, i.title COLLATE NOCASE ASC",
-        _ => "i.updated_at DESC, i.title COLLATE NOCASE ASC",
+        _ => "MAX(i.updated_at, i.created_at) DESC, i.title COLLATE NOCASE ASC",
     };
 
     let limit = q.limit.unwrap_or(500).clamp(1, 5000);
@@ -2291,6 +2292,62 @@ pub fn sync_collection_statuses(conn: &Connection, library_id: i64) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_default_sort_groups_by_circle_and_merges_updated_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_exe_dir(tmp.path()).unwrap();
+        let conn = open_db(&paths.db_path).unwrap();
+        let lib = add_library(&conn, "Comics", "comic", None, None, "Comics", "auto").unwrap();
+
+        let make = |id: &str, title: &str, created: i64, updated: i64, circle: Option<&str>| {
+            conn.execute(
+                "INSERT INTO items (id, library_id, media_type, title, rel_path, created_at, updated_at)
+                 VALUES (?1, ?2, 'comic', ?3, ?4, ?5, ?6)",
+                params![id, lib.id, title, format!("{id}.zip"), created, updated],
+            )
+            .unwrap();
+            if let Some(c) = circle {
+                let tag_id = ensure_tag_id(&conn, "circle", c).unwrap();
+                conn.execute(
+                    "INSERT INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
+                    params![id, tag_id],
+                )
+                .unwrap();
+            }
+        };
+
+        make("b1", "Work B1", 10, 100, Some("Beta"));
+        make("u1", "Unlabeled", 500, 10, None);
+        make("a2", "Work A2", 20, 200, Some("Alpha"));
+        make("a1", "Work A1", 30, 30, Some("Alpha"));
+
+        let by_default = query_items(
+            &conn,
+            &paths,
+            &ItemQuery {
+                media_type: Some("comic".to_string()),
+                sort_by: Some("default".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ids_default: Vec<&str> = by_default.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids_default, vec!["a1", "a2", "b1", "u1"]);
+
+        let by_updated = query_items(
+            &conn,
+            &paths,
+            &ItemQuery {
+                media_type: Some("comic".to_string()),
+                sort_by: Some("updated_desc".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ids_updated: Vec<&str> = by_updated.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids_updated, vec!["u1", "a2", "b1", "a1"]);
+    }
 
     #[test]
     fn test_parse_search_tokens_namespaces() {

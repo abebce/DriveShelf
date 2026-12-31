@@ -40,9 +40,11 @@ static COMIC_LEADING_PAREN_RE: Lazy<Regex> =
 static COMIC_LEADING_BRACKET_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[\[［【]([^\[\]［］【】]{1,80})[\]］】]\s*").unwrap());
 static COMIC_CONVENTION_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^(?:c\d{2,3}|comitia\s*\d*|コミティア\s*\d*|comic1.*|air\s*comiket.*|例大祭\s*\d*|サンクリ.*|砲雷撃戦.*)$")
+    Regex::new(r"(?i)^(?:c\d{2,3}|ff\d{1,3}|pf\d{1,3}|sc\d{1,3}|cwt\d{1,3}|comitia\s*\d*|コミティア\s*\d*|comic1.*|comic\s*city.*|comiket\s*\d*|air\s*comiket.*|例大祭\s*\d*|サンクリ.*|砲雷撃戦.*)$")
         .unwrap()
 });
+static COMIC_TRAILING_DUP_PAREN_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\s*\(\d{1,2}\)\s*$").unwrap());
 static COMIC_TRAILING_BRACKET_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\s*[\[［【]([^\[\]［］【】]{1,80})[\]］】]\s*$").unwrap());
 static COMIC_TRAILING_PAREN_TAG_RE: Lazy<Regex> =
@@ -701,8 +703,32 @@ fn is_non_author_bracket_tag(content: &str) -> bool {
     CONTAINS_BLACKLIST.iter().any(|b| lower.contains(b))
 }
 
-/// 从漫画文件名/标题跳过开头**所有**非作者前缀（如 `(C103)`、`[OMO&鬼畜王汉化組]`、`[Digital]`），
-/// 提取真正的作者/社团标签并清洗显示标题。
+/// 去掉漫画显示标题末尾的版本/翻译/汉化组/重复下载后缀 `[中国翻訳] [DL版] [XX汉化组] (1)`，
+/// 仅影响卡片显示名，绝不改动硬盘上的压缩包文件名。
+pub fn strip_trailing_comic_brackets(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    loop {
+        if let Some(m) = COMIC_TRAILING_DUP_PAREN_RE.find(&s) {
+            let trimmed = s[..m.start()].trim_end();
+            if !trimmed.is_empty() {
+                s = trimmed.to_string();
+                continue;
+            }
+        }
+        if let Some(m) = COMIC_TRAILING_BRACKET_RE.find(&s) {
+            let trimmed = s[..m.start()].trim_end();
+            if !trimmed.is_empty() {
+                s = trimmed.to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    s.trim().to_string()
+}
+
+/// 从漫画文件名/标题跳过开头**所有**非作者前缀（如 `(C103)`、`(FF47)`、`[OMO&鬼畜王汉化組]`、`[Digital]`），
+/// 提取真正的作者/社团标签，并剥离末尾 `[中国翻訳]`/`[DL版]`/`[汉化组]` 等标签得到干净显示标题。
 pub fn parse_comic_title_and_author(raw: &str) -> (String, Option<String>) {
     let mut rest = raw.trim();
     let mut author: Option<String> = None;
@@ -739,7 +765,12 @@ pub fn parse_comic_title_and_author(raw: &str) -> (String, Option<String>) {
         break;
     }
 
-    (rest.to_string(), author)
+    let cleaned = if author.is_none() && rest == raw.trim() && COMIC_TRAILING_BRACKET_RE.find(rest).is_some_and(|m| rest[..m.start()].trim().is_empty()) {
+        rest.to_string()
+    } else {
+        strip_trailing_comic_brackets(rest)
+    };
+    (cleaned, author)
 }
 
 fn strip_archive_ext(name: &str) -> &str {
@@ -2312,16 +2343,27 @@ mod tests {
         assert_eq!(
             parse_comic_title_and_author("[坂井] 性行為実習っ! (1 - 2.8) 合集[天希个人汉化]"),
             (
-                "性行為実習っ! (1 - 2.8) 合集[天希个人汉化]".to_string(),
+                "性行為実習っ! (1 - 2.8) 合集".to_string(),
                 Some("坂井".to_string())
             )
         );
         assert_eq!(
             parse_comic_title_and_author("(C103) [社团 (作者)] 书名 [汉化]"),
             (
-                "书名 [汉化]".to_string(),
+                "书名".to_string(),
                 Some("社团 (作者)".to_string())
             )
+        );
+        assert_eq!(
+            parse_comic_title_and_author("(FF47) [サービスヘブン (ハヤシ)] 今日から雌猫を飼うことになりました件 [中国語] [無修正]"),
+            (
+                "今日から雌猫を飼うことになりました件".to_string(),
+                Some("サービスヘブン (ハヤシ)".to_string())
+            )
+        );
+        assert_eq!(
+            parse_comic_title_and_author("某漫画 [廉价汉化组] (1)"),
+            ("某漫画".to_string(), None)
         );
         assert_eq!(
             parse_comic_title_and_author("【坂井】 标题"),
@@ -2357,11 +2399,11 @@ mod tests {
         item.media_type = "comic".into();
         item.is_archive = true;
         let p = analyze_comic_title_cleanup(&item).unwrap();
-        assert_eq!(p.proposed_title, "性行為実習っ! (1 - 2.8) 合集[天希个人汉化]");
+        assert_eq!(p.proposed_title, "性行為実習っ! (1 - 2.8) 合集");
         assert_eq!(p.proposed_circle_tag.as_deref(), Some("坂井"));
 
-        // 已有作者 Tag 时不再重复提议补全
-        item.title = "性行為実習っ! (1 - 2.8) 合集[天希个人汉化]".into();
+        // 已清洗标题且已有作者 Tag 时不再重复提议补全
+        item.title = "性行為実習っ! (1 - 2.8) 合集".into();
         item.tags = vec![crate::models::Tag {
             id: 1,
             namespace: "circle".into(),
@@ -2818,10 +2860,7 @@ mod tests {
             "[OMO&鬼畜王汉化組] [Digital] [しまぱん (立花オミナ)] 異世界ハーレム物語外伝 ~ナタリヤ編~ [中国翻訳] [DL版]",
         );
         assert_eq!(author.as_deref(), Some("しまぱん (立花オミナ)"));
-        assert_eq!(
-            title,
-            "異世界ハーレム物語外伝 ~ナタリヤ編~ [中国翻訳] [DL版]"
-        );
+        assert_eq!(title, "異世界ハーレム物語外伝 ~ナタリヤ編~");
     }
 
     #[test]
