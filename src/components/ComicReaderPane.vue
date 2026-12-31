@@ -26,6 +26,7 @@ const props = defineProps<{
   jumpSeq?: number
   active: boolean
   inSplit?: boolean
+  controlsTarget?: HTMLElement | null
 }>()
 
 const emit = defineEmits<{
@@ -127,6 +128,34 @@ const spreadIndices = computed(() =>
   computeSpreadIndices(currentPage.value, totalPages.value, mode.value, false),
 )
 
+// Track loaded page indices so images fade in cleanly instead of popping/stretching from a tiny box
+const loadedPages = ref<Set<number>>(new Set())
+const useInlineControls = computed(() => !props.inSplit && Boolean(props.controlsTarget))
+
+function markPageLoaded(idx: number) {
+  if (loadedPages.value.has(idx)) return
+  const next = new Set(loadedPages.value)
+  next.add(idx)
+  loadedPages.value = next
+}
+
+function isPageLoaded(idx: number): boolean {
+  return loadedPages.value.has(idx)
+}
+
+function syncLoadedFromImg(idx: number, el: HTMLImageElement | null) {
+  if (el && el.complete && el.naturalWidth > 0) {
+    markPageLoaded(idx)
+  }
+}
+
+watch(
+  () => props.manifest.item_id,
+  () => {
+    loadedPages.value = new Set()
+  },
+)
+
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let wheelLock = 0
 
@@ -201,10 +230,12 @@ watch(
 
 function preloadAhead() {
   if (mode.value === 'webtoon') return
-  for (let offset = 1; offset <= 3; offset++) {
+  const offsets = [1, 2, 3, 4, -1, -2]
+  for (const offset of offsets) {
     const idx = currentPage.value + offset
-    if (idx < totalPages.value) {
+    if (idx >= 0 && idx < totalPages.value) {
       const img = new Image()
+      img.onload = () => markPageLoaded(idx)
       img.src = comicPageUrl(props.manifest.item_id, idx)
     }
   }
@@ -342,12 +373,143 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="flex-1 min-h-0 flex flex-col">
-    <!-- Slim Single-Row Reader Controls Bar (Title lives in tab strip — zero duplication!) -->
-    <header class="h-9 px-2.5 bg-[#14161a]/95 border-b border-white/[0.08] flex items-center gap-2 shrink-0 relative z-20 min-w-0">
+    <!-- Inline Controls Teleported into Single Top Bar (reclaims full 36px vertical reading area!) -->
+    <Teleport v-if="useInlineControls && controlsTarget" :to="controlsTarget">
+      <div class="flex items-center gap-1.5 text-[11px] shrink-0">
+        <!-- Multi-Volume Exact Jump Selector -->
+        <div v-if="hasMultiVolumes" class="relative shrink-0">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 text-[11px] px-2 h-7 rounded-md border border-white/[0.12] bg-white/[0.05] hover:bg-white/[0.11] text-[#dce2ee] transition max-w-[140px]"
+            title="选择分卷直接跳转阅读"
+            @click="showVolumeMenu = !showVolumeMenu"
+          >
+            <List class="w-3 h-3 text-[#7cb0ff] shrink-0" />
+            <span class="truncate">{{ currentVolumeIndex + 1 }}/{{ volumes.length }} 卷</span>
+            <ChevronDown class="w-3 h-3 opacity-70 shrink-0" />
+          </button>
+
+          <div v-if="showVolumeMenu" class="fixed inset-0 z-10" @click="showVolumeMenu = false" />
+
+          <div
+            v-if="showVolumeMenu"
+            class="absolute right-0 top-full mt-1.5 z-40 w-72 max-h-80 overflow-y-auto rounded-xl border border-white/[0.12] bg-[#1a1d23] shadow-2xl p-1.5 space-y-0.5"
+          >
+            <div class="px-2.5 py-1.5 text-[11px] text-[#8d96a5] border-b border-white/[0.07] mb-1">
+              选择分卷直接跳转（共 {{ volumes.length }} 卷 · {{ totalPages }} 页）
+            </div>
+            <button
+              v-for="v in volumes"
+              :key="v.index"
+              type="button"
+              class="w-full px-2.5 py-2 rounded-lg text-left text-xs flex items-center justify-between gap-2 transition"
+              :class="
+                v.index === currentVolumeIndex
+                  ? 'bg-[#4c8bf5]/20 text-[#9dc4ff] font-medium'
+                  : 'text-[#d0d5df] hover:bg-white/[0.07]'
+              "
+              @click="jumpToVolume(v.index)"
+            >
+              <span class="truncate flex-1 min-w-0">
+                <span class="font-mono opacity-65 mr-1.5">{{ v.index + 1 }}.</span>{{ v.name }}
+              </span>
+              <span class="text-[10px] font-mono text-[#8d96a5] shrink-0">{{ v.page_count }} 页</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="flex rounded-md border border-white/[0.12] overflow-hidden h-7">
+          <button
+            class="px-2 inline-flex items-center gap-1 transition whitespace-nowrap"
+            :class="mode === 'single' ? 'bg-[#4c8bf5] text-white' : 'hover:bg-white/[0.07] text-[#a7b0be]'"
+            title="单页模式"
+            @click="mode = 'single'"
+          >
+            <Square class="w-3 h-3" />
+            <span>单页</span>
+          </button>
+          <button
+            class="px-2 inline-flex items-center gap-1 transition whitespace-nowrap"
+            :class="mode === 'double' ? 'bg-[#4c8bf5] text-white' : 'hover:bg-white/[0.07] text-[#a7b0be]'"
+            title="双页模式"
+            @click="mode = 'double'"
+          >
+            <Columns2 class="w-3 h-3" />
+            <span>双页</span>
+          </button>
+          <button
+            class="px-2 inline-flex items-center gap-1 transition whitespace-nowrap"
+            :class="mode === 'webtoon' ? 'bg-[#4c8bf5] text-white' : 'hover:bg-white/[0.07] text-[#a7b0be]'"
+            title="滚动模式（垂直连续阅读，支持缩放）"
+            @click="mode = 'webtoon'; jumpToPage(currentPage)"
+          >
+            <ScrollText class="w-3 h-3" />
+            <span>滚动</span>
+          </button>
+        </div>
+
+        <div
+          v-if="mode === 'webtoon'"
+          class="flex items-center rounded-md border border-white/[0.12] overflow-hidden h-7"
+          title="调整页面宽度缩放（也支持 Ctrl + 滚轮）"
+        >
+          <button
+            type="button"
+            class="px-1.5 h-full hover:bg-white/[0.08] text-[#989fab] hover:text-white disabled:opacity-35 transition"
+            :disabled="webtoonZoom <= MIN_ZOOM"
+            title="缩小 (Ctrl -)"
+            @click="zoomOut"
+          >
+            <Minus class="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            class="px-1.5 h-full font-mono text-[10px] text-[#dce2ee] hover:bg-white/[0.08] min-w-[38px] text-center transition"
+            title="点击重置为 100% (Ctrl 0)"
+            @click="resetZoom"
+          >
+            {{ webtoonZoom }}%
+          </button>
+          <button
+            type="button"
+            class="px-1.5 h-full hover:bg-white/[0.08] text-[#989fab] hover:text-white disabled:opacity-35 transition"
+            :disabled="webtoonZoom >= MAX_ZOOM"
+            title="放大 (Ctrl +)"
+            @click="zoomIn"
+          >
+            <Plus class="w-3 h-3" />
+          </button>
+        </div>
+
+        <button
+          v-else
+          class="px-2 h-7 rounded-md border transition inline-flex items-center gap-1 whitespace-nowrap"
+          :class="
+            fitWidth
+              ? 'border-[#4c8bf5]/60 bg-[#4c8bf5]/15 text-[#7cb0ff]'
+              : 'border-white/[0.12] text-[#a7b0be] hover:bg-white/[0.07]'
+          "
+          :title="fitWidth ? '当前：适应宽度（点击切换适应高度）' : '当前：适应高度（点击切换适应宽度）'"
+          @click="fitWidth = !fitWidth"
+        >
+          <Maximize2 class="w-3 h-3" />
+          <span>{{ fitWidth ? '适应宽' : '适应高' }}</span>
+        </button>
+
+        <span class="font-mono text-[#989fab] px-0.5 whitespace-nowrap tabular-nums">
+          {{ totalPages > 0 ? currentPage + 1 : 0 }}/{{ totalPages }}
+        </span>
+      </div>
+    </Teleport>
+
+    <!-- Slim Per-Pane Controls Bar (ONLY shown in Split View!) -->
+    <header
+      v-if="inSplit"
+      class="h-8 px-2.5 bg-[#14161a]/95 border-b border-white/[0.08] flex items-center gap-2 shrink-0 relative z-20 min-w-0"
+    >
       <div class="min-w-0 flex-1 flex items-center gap-1.5">
-        <!-- Subtle active-pane focus indicator dot (only when split) -->
+        <!-- Subtle active-pane focus indicator dot -->
         <span
-          v-if="inSplit"
           class="w-1.5 h-1.5 rounded-full shrink-0 transition"
           :class="active ? 'bg-sky-400' : 'bg-white/25'"
           :title="active ? '当前键盘控制此侧' : '点击此侧切换键盘控制'"
@@ -357,7 +519,7 @@ onBeforeUnmount(() => {
         <div v-if="hasMultiVolumes" class="relative shrink-0">
           <button
             type="button"
-            class="inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-md border border-white/[0.12] bg-white/[0.05] hover:bg-white/[0.11] text-[#dce2ee] transition max-w-[160px]"
+            class="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-md border border-white/[0.12] bg-white/[0.05] hover:bg-white/[0.11] text-[#dce2ee] transition max-w-[140px]"
             title="选择分卷直接跳转阅读"
             @click="showVolumeMenu = !showVolumeMenu"
           >
@@ -399,31 +561,28 @@ onBeforeUnmount(() => {
       <div class="ml-auto flex items-center gap-1.5 text-[11px] shrink-0">
         <div class="flex rounded-md border border-white/[0.12] overflow-hidden">
           <button
-            class="px-1.5 py-1 inline-flex items-center gap-1 transition whitespace-nowrap"
+            class="px-1.5 py-0.5 inline-flex items-center gap-1 transition whitespace-nowrap"
             :class="mode === 'single' ? 'bg-[#4c8bf5] text-white' : 'hover:bg-white/[0.07] text-[#989fab]'"
             title="单页模式"
             @click="mode = 'single'"
           >
             <Square class="w-3 h-3" />
-            <span v-if="!inSplit">单页</span>
           </button>
           <button
-            class="px-1.5 py-1 inline-flex items-center gap-1 transition whitespace-nowrap"
+            class="px-1.5 py-0.5 inline-flex items-center gap-1 transition whitespace-nowrap"
             :class="mode === 'double' ? 'bg-[#4c8bf5] text-white' : 'hover:bg-white/[0.07] text-[#989fab]'"
             title="双页模式"
             @click="mode = 'double'"
           >
             <Columns2 class="w-3 h-3" />
-            <span v-if="!inSplit">双页</span>
           </button>
           <button
-            class="px-1.5 py-1 inline-flex items-center gap-1 transition whitespace-nowrap"
+            class="px-1.5 py-0.5 inline-flex items-center gap-1 transition whitespace-nowrap"
             :class="mode === 'webtoon' ? 'bg-[#4c8bf5] text-white' : 'hover:bg-white/[0.07] text-[#989fab]'"
             title="滚动模式（垂直连续阅读，支持缩放）"
             @click="mode = 'webtoon'; jumpToPage(currentPage)"
           >
             <ScrollText class="w-3 h-3" />
-            <span v-if="!inSplit">滚动</span>
           </button>
         </div>
 
@@ -434,7 +593,7 @@ onBeforeUnmount(() => {
         >
           <button
             type="button"
-            class="px-1 py-1 hover:bg-white/[0.08] text-[#989fab] hover:text-white disabled:opacity-35 transition"
+            class="px-1 py-0.5 hover:bg-white/[0.08] text-[#989fab] hover:text-white disabled:opacity-35 transition"
             :disabled="webtoonZoom <= MIN_ZOOM"
             title="缩小 (Ctrl -)"
             @click="zoomOut"
@@ -443,7 +602,7 @@ onBeforeUnmount(() => {
           </button>
           <button
             type="button"
-            class="px-1.5 py-1 font-mono text-[10px] text-[#dce2ee] hover:bg-white/[0.08] min-w-[38px] text-center transition"
+            class="px-1.5 py-0.5 font-mono text-[10px] text-[#dce2ee] hover:bg-white/[0.08] min-w-[38px] text-center transition"
             title="点击重置为 100% (Ctrl 0)"
             @click="resetZoom"
           >
@@ -451,7 +610,7 @@ onBeforeUnmount(() => {
           </button>
           <button
             type="button"
-            class="px-1 py-1 hover:bg-white/[0.08] text-[#989fab] hover:text-white disabled:opacity-35 transition"
+            class="px-1 py-0.5 hover:bg-white/[0.08] text-[#989fab] hover:text-white disabled:opacity-35 transition"
             :disabled="webtoonZoom >= MAX_ZOOM"
             title="放大 (Ctrl +)"
             @click="zoomIn"
@@ -462,7 +621,7 @@ onBeforeUnmount(() => {
 
         <button
           v-else
-          class="px-1.5 py-1 rounded-md border transition inline-flex items-center gap-1 whitespace-nowrap"
+          class="px-1.5 py-0.5 rounded-md border transition inline-flex items-center gap-1 whitespace-nowrap"
           :class="
             fitWidth
               ? 'border-[#4c8bf5]/60 bg-[#4c8bf5]/15 text-[#7cb0ff]'
@@ -472,7 +631,6 @@ onBeforeUnmount(() => {
           @click="fitWidth = !fitWidth"
         >
           <Maximize2 class="w-3 h-3" />
-          <span v-if="!inSplit">{{ fitWidth ? '适应宽' : '适应高' }}</span>
         </button>
 
         <span class="font-mono text-[#989fab] px-1 whitespace-nowrap tabular-nums">
@@ -480,7 +638,6 @@ onBeforeUnmount(() => {
         </span>
 
         <button
-          v-if="inSplit"
           type="button"
           class="p-1 rounded hover:bg-white/[0.1] text-[#8d96a5] hover:text-white transition"
           title="仅展开此漫画"
@@ -500,7 +657,7 @@ onBeforeUnmount(() => {
     <div
       v-else-if="mode === 'webtoon'"
       ref="webtoonContainer"
-      class="flex-1 overflow-auto flex flex-col items-center py-4 gap-1 bg-zinc-950"
+      class="flex-1 overflow-auto flex flex-col items-center py-2 gap-1 bg-zinc-950"
       @scroll.passive="handleWebtoonScroll"
       @wheel="handleWebtoonWheel"
     >
@@ -508,7 +665,7 @@ onBeforeUnmount(() => {
         <div
           v-if="volumeStartMap.has(p.index)"
           :style="webtoonContentStyle"
-          class="py-2.5 px-4 my-2 rounded-lg bg-white/[0.06] border border-white/[0.09] text-xs text-[#b7c0d0] flex items-center justify-between gap-2 transition-[width] duration-150"
+          class="py-2 px-4 my-1.5 rounded-lg bg-white/[0.06] border border-white/[0.09] text-xs text-[#b7c0d0] flex items-center justify-between gap-2"
         >
           <span class="truncate font-medium">
             第 {{ volumeStartMap.get(p.index)!.index + 1 }} 卷 · {{ volumeStartMap.get(p.index)!.name }}
@@ -518,52 +675,83 @@ onBeforeUnmount(() => {
           </span>
         </div>
         <img
+          :ref="(el) => syncLoadedFromImg(p.index, el as HTMLImageElement | null)"
           :data-page="p.index"
           :src="comicPageUrl(manifest.item_id, p.index)"
           :alt="p.name"
           loading="lazy"
+          decoding="async"
           :style="webtoonContentStyle"
-          class="h-auto block select-none transition-[width] duration-150"
+          class="h-auto block select-none transition-opacity duration-150"
+          :class="isPageLoaded(p.index) ? 'opacity-100' : 'opacity-0 min-h-[320px] bg-white/[0.02]'"
+          @load="markPageLoaded(p.index)"
         />
       </template>
     </div>
 
-    <!-- Single / Double Page Canvas -->
+    <!-- Single / Double Page Canvas (edge-to-edge fit height with true book spine!) -->
     <div
       v-else
-      class="flex-1 relative min-h-0 flex items-center justify-center cursor-pointer"
-      :class="fitWidth ? 'overflow-y-auto items-start py-4' : 'overflow-hidden'"
+      class="flex-1 relative min-h-0 flex justify-center cursor-pointer group/canvas"
+      :class="fitWidth ? 'overflow-y-auto items-start py-1 px-1' : 'overflow-hidden items-center p-1'"
       @click="handleCanvasClick"
       @wheel="handleWheel"
     >
-      <div class="flex items-center justify-center gap-1 max-w-full" :class="fitWidth ? 'w-full px-6' : 'h-full px-10'">
-        <img
-          v-for="idx in spreadIndices"
+      <div
+        class="flex items-center justify-center max-w-full"
+        :class="[
+          fitWidth ? 'w-full' : 'w-full h-full',
+          spreadIndices.length === 2 ? 'gap-0.5' : '',
+        ]"
+      >
+        <div
+          v-for="(idx, pos) in spreadIndices"
           :key="idx"
-          :src="comicPageUrl(manifest.item_id, idx)"
-          :alt="manifest.pages[idx]?.name"
-          draggable="false"
-          :class="
+          class="flex items-center min-w-0"
+          :class="[
             fitWidth
-              ? mode === 'double' && spreadIndices.length === 2
-                ? 'w-1/2 h-auto object-contain'
-                : 'max-w-5xl w-full h-auto object-contain'
-              : mode === 'double' && spreadIndices.length === 2
-                ? 'max-h-full max-w-[49%] object-contain'
-                : 'max-h-full max-w-full object-contain'
-          "
-        />
+              ? spreadIndices.length === 2
+                ? 'w-1/2'
+                : 'w-full justify-center'
+              : spreadIndices.length === 2
+                ? 'flex-1 h-full'
+                : 'w-full h-full justify-center',
+            spreadIndices.length === 2 ? (pos === 0 ? 'justify-end' : 'justify-start') : '',
+          ]"
+        >
+          <img
+            :ref="(el) => syncLoadedFromImg(idx, el as HTMLImageElement | null)"
+            :src="comicPageUrl(manifest.item_id, idx)"
+            :alt="manifest.pages[idx]?.name"
+            draggable="false"
+            decoding="sync"
+            class="select-none transition-opacity duration-150"
+            :class="[
+              isPageLoaded(idx) ? 'opacity-100' : 'opacity-0',
+              fitWidth
+                ? spreadIndices.length === 2
+                  ? 'w-full h-auto object-contain'
+                  : 'max-w-6xl w-full h-auto object-contain'
+                : spreadIndices.length === 2
+                  ? pos === 0
+                    ? 'h-full w-auto max-w-full max-h-full object-contain object-right'
+                    : 'h-full w-auto max-w-full max-h-full object-contain object-left'
+                  : 'h-full w-auto max-w-full max-h-full object-contain',
+            ]"
+            @load="markPageLoaded(idx)"
+          />
+        </div>
       </div>
 
       <button
-        class="absolute left-2 top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/40 hover:bg-black/70 text-zinc-200 transition"
+        class="absolute left-2 top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/45 hover:bg-black/75 text-zinc-200 opacity-30 group-hover/canvas:opacity-90 transition"
         title="上一页"
         @click.stop="goPrev"
       >
         <ChevronLeft class="w-5 h-5" />
       </button>
       <button
-        class="absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/40 hover:bg-black/70 text-zinc-200 transition"
+        class="absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/45 hover:bg-black/75 text-zinc-200 opacity-30 group-hover/canvas:opacity-90 transition"
         title="下一页"
         @click.stop="goNext"
       >
@@ -571,10 +759,10 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- Bottom Progress Bar -->
+    <!-- Slim Bottom Progress Bar -->
     <footer
       v-if="totalPages > 1"
-      class="h-10 px-4 bg-[#14161a]/95 border-t border-white/[0.08] flex items-center gap-3 shrink-0 text-xs"
+      class="h-8 px-3.5 bg-[#14161a]/95 border-t border-white/[0.08] flex items-center gap-3 shrink-0 text-[11px]"
     >
       <span
         v-if="hasMultiVolumes && currentVolume"
@@ -594,8 +782,8 @@ onBeforeUnmount(() => {
         class="flex-1 accent-[#4c8bf5] cursor-pointer"
         @input="jumpToPage(Number(($event.target as HTMLInputElement).value))"
       />
-      <span class="font-mono text-[#989fab] w-20 text-right">
-        {{ currentPage + 1 }} / {{ totalPages }}
+      <span class="font-mono text-[#989fab] w-16 text-right tabular-nums">
+        {{ currentPage + 1 }}/{{ totalPages }}
       </span>
     </footer>
   </div>

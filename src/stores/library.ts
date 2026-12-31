@@ -1230,6 +1230,17 @@ export const useLibraryStore = defineStore('library', () => {
     refreshAll()
   }
 
+  function jumpToTagFilter(tagStr: string) {
+    selectedItemId.value = null
+    searchQuery.value = ''
+    ratingFilter.value = 'all'
+    clearedFilter.value = 'all'
+    reviewFilter.value = 'all'
+    untaggedOnly.value = false
+    selectedTagFilters.value = [tagStr]
+    refreshAll()
+  }
+
   return {
     envInfo,
     config,
@@ -1336,6 +1347,7 @@ export const useLibraryStore = defineStore('library', () => {
     openExternalFile,
     openFolder,
     toggleTagFilter,
+    jumpToTagFilter,
     showToast,
   }
 })

@@ -81,6 +81,7 @@ const emit = defineEmits<{
   setCoverFile: [itemId: string, imagePath: string]
   setCoverBytes: [itemId: string, bytes: Uint8Array]
   toggleTag: [itemId: string, rawTag: string]
+  jumpTag: [rawTag: string]
   setRating: [itemId: string, rating: number | null]
   setCleared: [itemId: string, cleared: boolean]
   notifyError: [message: string]
@@ -1154,19 +1155,30 @@ onBeforeUnmount(() => {
               :class="tagDropdownOpen ? 'border-ds-accent ring-1 ring-[var(--accent-ring)]' : 'border-ds-hairline hover:border-ds-subtle'"
               @click="tagInputEl?.focus()"
             >
-              <button
+              <div
                 v-for="t in item.tags"
                 :key="t.id"
-                type="button"
-                class="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-0.5 rounded-full border transition group"
+                class="inline-flex items-center gap-1 text-xs font-medium pl-2.5 pr-1 py-0.5 rounded-full border transition group"
                 :class="tagPillClass(t.namespace)"
-                title="点击移除该标签"
-                @click.stop="emit('toggleTag', item.id, formatTag(t))"
               >
-                <span class="w-1.5 h-1.5 rounded-full" :class="tagDotClass(t.namespace)" />
-                <span>{{ t.name }}</span>
-                <X class="w-3 h-3 opacity-60 group-hover:opacity-100" />
-              </button>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1.5 hover:opacity-80 transition cursor-pointer"
+                  :title="`点击筛选所有包含「${t.name}」的作品`"
+                  @click.stop="emit('jumpTag', formatTag(t))"
+                >
+                  <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="tagDotClass(t.namespace)" />
+                  <span>{{ t.name }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="p-0.5 rounded-full hover:bg-black/10 dark:hover:bg-white/15 opacity-55 hover:opacity-100 transition cursor-pointer"
+                  :title="`移除标签「${t.name}」`"
+                  @click.stop="emit('toggleTag', item.id, formatTag(t))"
+                >
+                  <X class="w-3 h-3" />
+                </button>
+              </div>
 
               <input
                 ref="tagInputEl"

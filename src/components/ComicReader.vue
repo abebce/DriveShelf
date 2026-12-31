@@ -58,6 +58,7 @@ const focusedPane = ref<SplitSide>('left')
 const draggingDivider = ref(false)
 const tabStripEl = ref<HTMLElement | null>(null)
 const readerAreaEl = ref<HTMLElement | null>(null)
+const inlineControlsEl = ref<HTMLElement | null>(null)
 
 const isSplitActive = computed(
   () =>
@@ -524,6 +525,13 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
+      <!-- Inline controls slot for single-pane reading (eliminates the extra toolbar row!) -->
+      <div
+        v-show="!isSplitActive"
+        ref="inlineControlsEl"
+        class="flex items-center gap-1.5 shrink-0 pl-2 border-l border-white/[0.08]"
+      />
+
       <!-- Right Actions: Swap (when split) / Split View / Back to Shelf / Close All -->
       <div class="flex items-center gap-1 shrink-0 pl-2 border-l border-white/[0.08]">
         <button
@@ -584,6 +592,7 @@ onBeforeUnmount(() => {
           :jump-seq="tab.jumpSeq"
           :active="!minimized && isPaneFocused(tab.id)"
           :in-split="isSplitActive"
+          :controls-target="!isSplitActive && tab.id === activeTabId ? inlineControlsEl : null"
           @save-progress="(p) => emit('saveProgress', tab.id, p)"
           @minimize="isSplitActive ? closeSplitView() : emit('minimize')"
           @expand-only="expandOnlyTab(tab.id)"

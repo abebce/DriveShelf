@@ -1535,6 +1535,7 @@ function isGameCleared(item: Item): boolean {
       @set-cover-file="store.setItemCoverFromFile"
       @set-cover-bytes="store.setItemCoverFromBytes"
       @toggle-tag="store.toggleItemTag"
+      @jump-tag="store.jumpToTagFilter"
       @set-rating="store.setItemRating"
       @set-cleared="store.setItemCleared"
       @notify-error="(msg) => store.showToast(msg, 'error')"
