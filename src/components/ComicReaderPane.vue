@@ -76,7 +76,7 @@ const webtoonContainer = ref<HTMLElement | null>(null)
 
 const webtoonContentStyle = computed(() => ({
   width: `${Math.round((BASE_WEBTOON_WIDTH * webtoonZoom.value) / 100)}px`,
-  maxWidth: '96vw',
+  maxWidth: '100%',
 }))
 
 function setWebtoonZoom(next: number) {
@@ -341,9 +341,9 @@ onBeforeUnmount(() => {
 <template>
   <div class="flex-1 min-h-0 flex flex-col">
     <!-- Reader Controls Bar -->
-    <header class="h-11 px-4 bg-[#14161a]/95 border-b border-white/[0.08] flex items-center gap-3 shrink-0 relative z-20">
-      <div class="min-w-0 flex items-center gap-2">
-        <span class="text-xs font-medium truncate max-w-xs text-[#e5e9f0]">{{ manifest.title }}</span>
+    <header class="h-11 px-3 bg-[#14161a]/95 border-b border-white/[0.08] flex items-center gap-2 shrink-0 relative z-20 min-w-0">
+      <div class="min-w-0 flex-1 flex items-center gap-2">
+        <span class="text-xs font-medium truncate text-[#e5e9f0]">{{ manifest.title }}</span>
 
         <!-- Multi-Volume Exact Jump Selector -->
         <div v-if="hasMultiVolumes" class="relative shrink-0">
@@ -395,7 +395,7 @@ onBeforeUnmount(() => {
         </span>
       </div>
 
-      <div class="ml-auto flex items-center gap-2 text-xs">
+      <div class="ml-auto flex items-center gap-1.5 text-xs shrink-0">
         <div class="flex rounded-md border border-white/[0.12] overflow-hidden">
           <button
             class="px-2 py-1 inline-flex items-center gap-1 transition"
@@ -474,7 +474,7 @@ onBeforeUnmount(() => {
           {{ fitWidth ? '适应宽' : '适应高' }}
         </button>
 
-        <span class="font-mono text-[#989fab] px-2">
+        <span class="font-mono text-[#989fab] px-1 whitespace-nowrap">
           {{ totalPages > 0 ? currentPage + 1 : 0 }} / {{ totalPages }}
         </span>
       </div>
@@ -538,7 +538,7 @@ onBeforeUnmount(() => {
                 ? 'w-1/2 h-auto object-contain'
                 : 'max-w-5xl w-full h-auto object-contain'
               : mode === 'double' && spreadIndices.length === 2
-                ? 'max-h-full max-w-[49vw] object-contain'
+                ? 'max-h-full max-w-[49%] object-contain'
                 : 'max-h-full max-w-full object-contain'
           "
         />

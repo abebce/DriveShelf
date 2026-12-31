@@ -115,3 +115,65 @@ export function pruneEmptyTabGroups(
   const used = new Set(tabs.map((t) => t.groupId).filter((id): id is string => Boolean(id)))
   return groups.filter((g) => used.has(g.id))
 }
+
+export type SplitSide = 'left' | 'right'
+
+/**
+ * 仿 Windows 贴边分屏 / Chrome 拆分视图：根据拖拽指针在阅读区域的位置判断落入左半区还是右半区。
+ */
+export function resolveSplitDropSide(
+  clientX: number,
+  clientY: number,
+  headerBottomY: number,
+  viewportWidth: number,
+  tabCount: number,
+): SplitSide | null {
+  if (tabCount < 2 || viewportWidth <= 0) return null
+  if (clientY <= headerBottomY + 8) return null
+  return clientX < viewportWidth / 2 ? 'left' : 'right'
+}
+
+/**
+ * 计算将某个标签拖入左侧或右侧拆分视图后的左右标签 ID。
+ * 保证左右两侧始终为两个不同的标签（若已在拆分视图中拖到另一侧则自动交换）。
+ */
+export function applySplitSnap(
+  currentLeftId: string | null,
+  currentRightId: string | null,
+  draggedTabId: string,
+  side: SplitSide,
+  allTabIds: readonly string[],
+): { leftTabId: string; rightTabId: string | null } {
+  if (allTabIds.length < 2) {
+    return { leftTabId: draggedTabId, rightTabId: null }
+  }
+  const hasSplit =
+    Boolean(currentLeftId) &&
+    Boolean(currentRightId) &&
+    currentLeftId !== currentRightId &&
+    allTabIds.includes(currentLeftId!) &&
+    allTabIds.includes(currentRightId!)
+
+  const firstOther = (excludeId: string): string | null =>
+    allTabIds.find((id) => id !== excludeId) ?? null
+
+  if (side === 'left') {
+    const right = hasSplit
+      ? currentRightId === draggedTabId
+        ? currentLeftId!
+        : currentRightId!
+      : currentLeftId && currentLeftId !== draggedTabId && allTabIds.includes(currentLeftId)
+        ? currentLeftId
+        : firstOther(draggedTabId)
+    return { leftTabId: draggedTabId, rightTabId: right }
+  }
+
+  const left = hasSplit
+    ? currentLeftId === draggedTabId
+      ? currentRightId!
+      : currentLeftId!
+    : currentLeftId && currentLeftId !== draggedTabId && allTabIds.includes(currentLeftId)
+      ? currentLeftId
+      : firstOther(draggedTabId)
+  return { leftTabId: left ?? draggedTabId, rightTabId: left && left !== draggedTabId ? draggedTabId : null }
+}

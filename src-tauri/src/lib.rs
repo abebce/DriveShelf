@@ -313,7 +313,6 @@ pub fn run() {
             commands::preview_title_cleanup,
             commands::apply_title_cleanup,
             commands::open_external_file,
-            commands::open_comic_window,
         ])
         .run(tauri::generate_context!())
         .expect("启动 DriveShelf 失败");

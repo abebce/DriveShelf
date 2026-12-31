@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { getCurrentWindow } from '@tauri-apps/api/window'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import {
   BookOpen,
@@ -81,7 +80,6 @@ function loadLandscapeColumns(): 4 | 5 {
 }
 
 const store = useLibraryStore()
-const popoutComicId = new URLSearchParams(window.location.search).get('comicPopout')
 const landscapeColumns = ref<4 | 5>(loadLandscapeColumns())
 
 function setLandscapeColumns(cols: 4 | 5) {
@@ -198,20 +196,8 @@ function applyTheme(dark: boolean) {
 onMounted(() => {
   const saved = localStorage.getItem('driveshelf_theme')
   applyTheme(saved !== 'light')
-  if (popoutComicId) {
-    store.openComicById(popoutComicId)
-    return
-  }
   store.init()
 })
-
-function closePopoutWindow() {
-  try {
-    getCurrentWindow().close()
-  } catch {
-    window.close()
-  }
-}
 
 watch(
   () => [
@@ -529,33 +515,7 @@ function isGameCleared(item: Item): boolean {
 </script>
 
 <template>
-  <div v-if="popoutComicId" class="h-screen w-screen bg-[#0d0e11] text-[#edeff3]">
-    <ComicReader
-      v-if="store.comicTabs.length > 0"
-      :tabs="store.comicTabs"
-      :groups="store.comicTabGroups"
-      :active-tab-id="store.activeComicTabId"
-      :minimized="false"
-      :is-popout="true"
-      @switch-tab="store.switchComicTab"
-      @close-tab="closePopoutWindow"
-      @close-other-tabs="store.closeOtherComicTabs"
-      @minimize="closePopoutWindow"
-      @close-all="closePopoutWindow"
-      @reorder-tabs="store.reorderComicTabs"
-      @create-group="store.createComicTabGroup"
-      @assign-group="store.assignTabToGroup"
-      @update-group="store.updateComicTabGroup"
-      @toggle-group-collapse="store.toggleComicTabGroupCollapse"
-      @ungroup="store.ungroupComicTabGroup"
-      @close-group="store.closeComicTabGroup"
-      @save-progress="(itemId, p) => store.saveItemProgress(itemId, p)"
-    />
-    <div v-else class="h-full flex items-center justify-center text-sm text-[#989fab]">
-      正在加载漫画…
-    </div>
-  </div>
-  <div v-else class="h-screen w-screen flex bg-ds-canvas text-ds-primary">
+  <div class="h-screen w-screen flex bg-ds-canvas text-ds-primary">
     <!-- Shared SVG Distress Filter for Classic Cleared Stamp -->
     <svg width="0" height="0" class="fixed pointer-events-none" aria-hidden="true">
       <defs>
@@ -1662,7 +1622,6 @@ function isGameCleared(item: Item): boolean {
       @toggle-group-collapse="store.toggleComicTabGroupCollapse"
       @ungroup="store.ungroupComicTabGroup"
       @close-group="store.closeComicTabGroup"
-      @popout-tab="store.popoutComicTab"
       @save-progress="(itemId, p) => store.saveItemProgress(itemId, p)"
     />
 

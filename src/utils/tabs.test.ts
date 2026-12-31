@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
+  applySplitSnap,
   buildTabStripSegments,
   pruneEmptyTabGroups,
   resolveNextActiveTabId,
+  resolveSplitDropSide,
 } from './tabs'
 import type { ComicTab, ComicTabGroup } from '../types'
 
@@ -56,5 +58,45 @@ describe('comic multi-tab helpers', () => {
     ]
     const pruned = pruneEmptyTabGroups([makeTab('a', 'g2')], groups)
     expect(pruned.map((g) => g.id)).toEqual(['g2'])
+  })
+
+  it('resolves left and right split drop zones only below tab strip with 2+ tabs', () => {
+    expect(resolveSplitDropSide(100, 200, 40, 1200, 1)).toBeNull()
+    expect(resolveSplitDropSide(100, 30, 40, 1200, 2)).toBeNull()
+    expect(resolveSplitDropSide(200, 200, 40, 1200, 2)).toBe('left')
+    expect(resolveSplitDropSide(900, 200, 40, 1200, 2)).toBe('right')
+  })
+
+  it('snaps tabs into Chrome-style left/right split view, swaps, and replaces cleanly', () => {
+    // Starting from single view (active='a'), drag 'b' to right
+    expect(applySplitSnap('a', null, 'b', 'right', ['a', 'b'])).toEqual({
+      leftTabId: 'a',
+      rightTabId: 'b',
+    })
+    // Starting from single view (active='a'), drag 'b' to left
+    expect(applySplitSnap('a', null, 'b', 'left', ['a', 'b'])).toEqual({
+      leftTabId: 'b',
+      rightTabId: 'a',
+    })
+    // Dragging active tab 'a' to right while only 2 tabs exist puts 'b' on left and 'a' on right
+    expect(applySplitSnap('a', null, 'a', 'right', ['a', 'b'])).toEqual({
+      leftTabId: 'b',
+      rightTabId: 'a',
+    })
+    // Already split (a | b), drag 'b' to left swaps to (b | a)
+    expect(applySplitSnap('a', 'b', 'b', 'left', ['a', 'b', 'c'])).toEqual({
+      leftTabId: 'b',
+      rightTabId: 'a',
+    })
+    // Already split (a | b), drag 'c' to right replaces right -> (a | c)
+    expect(applySplitSnap('a', 'b', 'c', 'right', ['a', 'b', 'c'])).toEqual({
+      leftTabId: 'a',
+      rightTabId: 'c',
+    })
+    // Already split (a | b), drag 'c' to left replaces left -> (c | b)
+    expect(applySplitSnap('a', 'b', 'c', 'left', ['a', 'b', 'c'])).toEqual({
+      leftTabId: 'c',
+      rightTabId: 'b',
+    })
   })
 })
