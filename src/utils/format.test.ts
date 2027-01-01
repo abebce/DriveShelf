@@ -6,6 +6,7 @@ import {
   formatPlayTime,
   formatTag,
   getTagCategoriesForMedia,
+  groupItemsByCircle,
   normalizeNamespace,
   parseTagsInput,
   reorderWithinList,
@@ -97,5 +98,39 @@ describe('format utils', () => {
     expect(getTagCategoriesForMedia('novel').map((c) => c.key)).toEqual(['circle', 'tag'])
     expect(getTagCategoriesForMedia('video').map((c) => c.key)).toEqual(['circle', 'tag'])
     expect(getTagCategoriesForMedia('audio').map((c) => c.key)).toEqual(['circle', 'tag'])
+  })
+
+  it('groups comics by circle tag with multi-work authors first and untagged last', () => {
+    const mk = (id: string, title: string, circles: string[]) =>
+      ({
+        id,
+        title,
+        tags: circles.map((name, i) => ({
+          id: i + 1,
+          namespace: 'circle',
+          name,
+          count: 1,
+          sort_order: i + 1,
+        })),
+      }) as Parameters<typeof groupItemsByCircle>[0][number]
+
+    const input = [
+      mk('1', 'Work 10', ['Alpha']),
+      mk('2', 'NoAuthor B', []),
+      mk('3', 'Solo Book', ['Solo']),
+      mk('4', 'Work 2', ['alpha']),
+      mk('5', 'Work 1', ['Alpha']),
+      mk('6', 'NoAuthor A', []),
+    ]
+    const groups = groupItemsByCircle(input)
+    expect(groups.map((g) => g.label)).toEqual(['Alpha', 'Solo', '未标记作者'])
+    expect(groups[0].items.map((i) => i.title)).toEqual(['Work 1', 'Work 2', 'Work 10'])
+    expect(groups[0].filterTag).toBe('circle:Alpha')
+    expect(groups[1].items.map((i) => i.title)).toEqual(['Solo Book'])
+    expect(groups[2].isUntagged).toBe(true)
+    expect(groups[2].filterTag).toBeNull()
+    expect(groups[2].items.map((i) => i.title)).toEqual(['NoAuthor A', 'NoAuthor B'])
+    // 不修改原数组顺序
+    expect(input[0].id).toBe('1')
   })
 })

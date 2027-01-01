@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { convertFileSrc } from '@tauri-apps/api/core'
 import {
   BookOpen,
   BookText,
@@ -8,7 +7,6 @@ import {
   CheckSquare,
   ChevronDown,
   Clapperboard,
-  Clock,
   Film,
   Gamepad2,
   GripVertical,
@@ -28,12 +26,12 @@ import {
   X,
 } from 'lucide-vue-next'
 import AudioPlayerBar from './components/AudioPlayerBar.vue'
-import ClearedStamp from './components/ClearedStamp.vue'
 import ComicReader from './components/ComicReader.vue'
 import ComicTabBar from './components/ComicTabBar.vue'
 import ComicVolumeGroupModal from './components/ComicVolumeGroupModal.vue'
 import CoverCropModal from './components/CoverCropModal.vue'
 import DetailModal from './components/DetailModal.vue'
+import MediaCard from './components/MediaCard.vue'
 import NovelReader from './components/NovelReader.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import StarRating from './components/StarRating.vue'
@@ -48,7 +46,7 @@ import {
 import type { Item, ItemUpdate, MediaType, TagNamespace } from './types'
 import {
   displayTagFilter,
-  formatPlayTime,
+  groupItemsByCircle,
   normalizeNamespace,
   reorderWithinList,
   tagDotClass,
@@ -179,13 +177,13 @@ const gridLayoutClass = computed(() => {
   return getCoverFrameSpec(store.activeNav).gridClass
 })
 
-function coverAspectClass(type: MediaType): string {
-  return getCoverFrameSpec(type).aspectClass
-}
+const isComicAuthorGrouped = computed(
+  () => store.activeNav === 'comic' && store.sortBy === 'default',
+)
 
-function maxCardTags(type: MediaType): number {
-  return type === 'game' ? 6 : 2
-}
+const comicAuthorGroups = computed(() =>
+  isComicAuthorGrouped.value ? groupItemsByCircle(store.items) : [],
+)
 
 function applyTheme(dark: boolean) {
   isDark.value = dark
@@ -353,21 +351,6 @@ function closeBatchDropdownSoon() {
   }, 150)
 }
 
-function placeholderIcon(type: MediaType) {
-  switch (type) {
-    case 'game':
-      return Gamepad2
-    case 'comic':
-      return BookOpen
-    case 'novel':
-      return BookText
-    case 'video':
-      return Film
-    case 'audio':
-      return Headphones
-  }
-}
-
 function openMergeCollectionModal() {
   const selected = store.items.filter((i) => batchSelectedSet.value.has(i.id))
   if (selected.length < 2) {
@@ -507,10 +490,6 @@ function videoEpisodeCountBadge(item: Item): string | null {
     return `${item.file_count} 集`
   }
   return null
-}
-
-function isGameCleared(item: Item): boolean {
-  return item.media_type === 'game' && Boolean(item.is_cleared)
 }
 </script>
 
@@ -1172,210 +1151,95 @@ function isGameCleared(item: Item): boolean {
                 </table>
               </div>
 
+              <!-- Comic Default Sort: Fixed Single Row per Author (circle tag) -->
+              <div
+                v-else-if="isComicAuthorGrouped"
+                class="flex flex-col gap-5"
+              >
+                <section
+                  v-for="group in comicAuthorGroups"
+                  :key="group.key"
+                  class="flex flex-col gap-2.5"
+                >
+                  <div class="flex items-center gap-2.5 min-w-0">
+                    <button
+                      v-if="group.filterTag"
+                      type="button"
+                      class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/18 text-xs font-semibold transition shrink-0 max-w-[320px]"
+                      :title="`点击仅筛选作者「${group.label}」`"
+                      @click="store.toggleTagFilter(group.filterTag)"
+                    >
+                      <span class="w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0" />
+                      <span class="truncate">{{ group.label }}</span>
+                    </button>
+                    <span
+                      v-else
+                      class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-ds-hairline bg-ds-inset text-ds-muted text-xs font-medium shrink-0"
+                    >
+                      {{ group.label }}
+                    </span>
+                    <span class="text-[11px] font-mono text-ds-muted shrink-0">
+                      {{ group.items.length }} 部
+                    </span>
+                    <span class="flex-1 h-px bg-ds-hairline/80 min-w-[16px]" />
+                  </div>
+
+                  <div class="flex flex-nowrap gap-4 overflow-x-auto pb-2 pt-0.5 ds-row-scroll">
+                    <MediaCard
+                      v-for="item in group.items"
+                      :key="item.id"
+                      :item="item"
+                      extra-class="w-[180px] shrink-0"
+                      :is-dark="isDark"
+                      :batch-mode="store.batchMode"
+                      :batch-selected="batchSelectedSet.has(item.id)"
+                      :is-selected="store.selectedItemId === item.id"
+                      :is-running="store.isGameRunning(item.id)"
+                      :is-comic-reading="openComicTabIds.has(item.id)"
+                      :cover-version="store.coverVersion"
+                      :cover-broken="brokenCoverIds.has(item.id)"
+                      :cover-contained="isCoverContained(item)"
+                      :show-backdrop="hasCoverBackdrop(item)"
+                      :progress-badge="itemProgressBadge(item)"
+                      :episode-badge="videoEpisodeCountBadge(item)"
+                      :novel-badge="novelFormatBadge(item)"
+                      @card-click="handleCardClick"
+                      @card-dbl-click="handleCardDblClick"
+                      @comic-cover-click="handleComicCoverClick"
+                      @cover-load="onCoverLoad"
+                      @cover-error="markCoverBroken"
+                      @set-rating="(id, val) => store.setItemRating(id, val)"
+                    />
+                  </div>
+                </section>
+              </div>
+
               <!-- Grid Mode (Container-Adaptive + Aspect-Aware Covers + Zero Clutter) -->
               <div v-else :class="gridLayoutClass">
-                <article
+                <MediaCard
                   v-for="item in store.items"
                   :key="item.id"
-                  role="button"
-                  tabindex="0"
-                  class="group relative rounded-xl overflow-hidden border bg-ds-surface flex flex-col cursor-pointer transition-all duration-150 hover:-translate-y-0.5 hover:shadow-lg hover:shadow-black/20"
-                  :class="
-                    batchSelectedSet.has(item.id)
-                      ? 'border-ds-accent ring-2 ring-[var(--accent-ring)]'
-                      : store.isGameRunning(item.id)
-                        ? 'border-emerald-500/75 ring-2 ring-emerald-500/40'
-                        : store.selectedItemId === item.id
-                          ? 'border-ds-accent/80 ring-1 ring-[var(--accent-ring)]'
-                          : 'border-ds-hairline hover:border-ds-subtle'
-                  "
-                  @click="handleCardClick(item)"
-                  @dblclick="handleCardDblClick(item)"
-                >
-                  <!-- Aspect-Aware Zero-Crop Cover Frame -->
-                  <div
-                    class="w-full relative overflow-hidden bg-ds-inset"
-                    :class="coverAspectClass(item.media_type)"
-                    :title="item.media_type === 'comic' && !store.batchMode ? '点击封面直接阅读 · 点击下方文字查看详情' : undefined"
-                    @click="item.media_type === 'comic' ? ($event.stopPropagation(), handleComicCoverClick(item)) : undefined"
-                  >
-                    <template v-if="item.cover_abs && !brokenCoverIds.has(item.id)">
-                      <!-- Soft blurred ambient fill mounted ONLY after load confirms mismatched aspect ratio -->
-                      <img
-                        v-if="hasCoverBackdrop(item)"
-                        :src="`${convertFileSrc(item.cover_abs)}?v=${store.coverVersion}`"
-                        alt=""
-                        aria-hidden="true"
-                        loading="lazy"
-                        class="absolute inset-0 w-full h-full object-cover scale-125 blur-xl opacity-30 dark:opacity-35 brightness-95 dark:brightness-75 pointer-events-none select-none"
-                      />
-                      <img
-                        :src="`${convertFileSrc(item.cover_abs)}?v=${store.coverVersion}`"
-                        :alt="item.title"
-                        loading="lazy"
-                        class="relative z-[1] w-full h-full transition-transform duration-300"
-                        :class="
-                          isCoverContained(item)
-                            ? 'object-contain group-hover:scale-[1.02] drop-shadow-[0_2px_8px_rgba(0,0,0,0.22)] dark:drop-shadow-[0_4px_12px_rgba(0,0,0,0.45)]'
-                            : 'object-cover group-hover:scale-[1.03]'
-                        "
-                        @load="onCoverLoad(item.id, $event)"
-                        @error="markCoverBroken(item.id)"
-                      />
-                    </template>
-                    <!-- Restrained No-Cover Placeholder (NO duplicated title text!) -->
-                    <div
-                      v-else
-                      class="w-full h-full flex flex-col items-center justify-center gap-2 text-ds-muted/50 bg-gradient-to-b from-ds-surface to-ds-inset"
-                    >
-                      <component :is="placeholderIcon(item.media_type)" class="w-8 h-8 opacity-40" />
-                      <span class="text-[10px] opacity-0 group-hover:opacity-80 transition">
-                        点开添加封面
-                      </span>
-                    </div>
-
-                    <!-- Batch Selection Checkbox -->
-                    <div
-                      v-if="store.batchMode"
-                      class="absolute top-2 left-2 z-[2] w-5 h-5 rounded-md border flex items-center justify-center transition shadow-sm"
-                      :class="
-                        batchSelectedSet.has(item.id)
-                          ? 'bg-ds-accent border-ds-accent text-white'
-                          : 'bg-black/55 border-white/50 text-transparent'
-                      "
-                    >
-                      <Check class="w-3.5 h-3.5" />
-                    </div>
-
-                    <!-- Live Steam-Style Running Game Badge -->
-                    <span
-                      v-if="item.media_type === 'game' && store.isGameRunning(item.id) && !store.batchMode"
-                      class="absolute top-2 left-2 z-[3] text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-600/95 text-white backdrop-blur-sm inline-flex items-center gap-1.5 shadow-md"
-                    >
-                      <span class="w-1.5 h-1.5 rounded-full bg-emerald-200 animate-pulse" />
-                      运行中
-                    </span>
-
-                    <!-- Video Episode Count (Only when multi-episode series) -->
-                    <span
-                      v-if="videoEpisodeCountBadge(item) && !store.batchMode"
-                      class="absolute top-2 left-2 z-[2] text-[10px] font-medium px-1.5 py-0.5 rounded bg-black/65 text-white/90 backdrop-blur-sm"
-                    >
-                      {{ videoEpisodeCountBadge(item) }}
-                    </span>
-
-                    <!-- Comic Multi-Volume Count Badge -->
-                    <span
-                      v-if="item.media_type === 'comic' && (item.volume_count ?? 0) > 1 && !store.batchMode"
-                      class="absolute top-2 left-2 z-[2] text-[10px] font-medium px-1.5 py-0.5 rounded bg-black/70 text-white/95 backdrop-blur-sm inline-flex items-center gap-1"
-                    >
-                      <Layers class="w-3 h-3 text-sky-300" />
-                      {{ item.volume_count }} 卷
-                    </span>
-
-                    <!-- Open Comic Tab Indicator -->
-                    <span
-                      v-if="item.media_type === 'comic' && openComicTabIds.has(item.id) && !store.batchMode"
-                      class="absolute bottom-2 left-2 z-[2] text-[10px] font-medium px-1.5 py-0.5 rounded bg-sky-500/90 text-white backdrop-blur-sm inline-flex items-center gap-1 shadow-sm"
-                    >
-                      <BookOpen class="w-2.5 h-2.5" />
-                      阅读中
-                    </span>
-
-                    <!-- Comic Cover Click-to-Read Hover Hint -->
-                    <div
-                      v-if="item.media_type === 'comic' && !store.batchMode"
-                      class="absolute inset-0 z-[2] flex items-center justify-center bg-black/0 group-hover:bg-black/25 opacity-0 group-hover:opacity-100 transition pointer-events-none"
-                    >
-                      <span class="px-2.5 py-1 rounded-full bg-black/75 text-white text-[11px] font-medium backdrop-blur-sm inline-flex items-center gap-1 shadow-md">
-                        <BookOpen class="w-3 h-3 text-sky-300" />
-                        点击阅读
-                      </span>
-                    </div>
-
-                    <!-- Novel Format Badge (TXT / EPUB / MD / PDF) -->
-                    <span
-                      v-if="novelFormatBadge(item) && !store.batchMode"
-                      class="absolute top-2 left-2 z-[2] text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-black/65 text-white/90 backdrop-blur-sm"
-                    >
-                      {{ novelFormatBadge(item) }}
-                    </span>
-
-                    <!-- Progress Badge (Comic / Audio / Video / Novel when tracked) -->
-                    <span
-                      v-if="itemProgressBadge(item)"
-                      class="absolute top-2 right-2 z-[2] text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-amber-500/95 text-neutral-950"
-                    >
-                      {{ itemProgressBadge(item) }}
-                    </span>
-
-                    <!-- External RJ Code: ONLY shown on ASMR -->
-                    <span
-                      v-if="item.media_type === 'audio' && item.external_code"
-                      class="absolute bottom-2 right-2 z-[2] text-[10px] font-mono font-medium px-1.5 py-0.5 rounded bg-black/75 text-amber-300 border border-white/10 select-text"
-                      @click.stop
-                    >
-                      {{ item.external_code }}
-                    </span>
-                  </div>
-
-                  <!-- Clean Card Body: Fixed-height Title + Fixed-height Tag Row + 5 Stars -->
-                  <div class="p-3 flex-1 flex flex-col gap-2">
-                    <h3
-                      class="text-[13px] font-medium line-clamp-2 leading-snug h-[2.75em] text-ds-primary select-text"
-                      :title="item.title"
-                    >
-                      {{ item.title }}
-                    </h3>
-
-                    <div
-                      class="flex items-center gap-1 overflow-hidden"
-                      :class="
-                        item.media_type === 'game'
-                          ? 'h-[44px] flex-wrap content-start'
-                          : 'h-[20px] flex-nowrap'
-                      "
-                      :title="item.tags.length > 0 ? item.tags.map((t) => t.name).join('、') : undefined"
-                    >
-                      <span
-                        v-for="t in item.tags.slice(0, maxCardTags(item.media_type))"
-                        :key="t.id"
-                        class="inline-flex items-center gap-1 text-[10px] leading-[14px] font-medium px-1.5 py-0.5 rounded border min-w-0 max-w-[108px]"
-                        :class="tagPillClass(t.namespace)"
-                      >
-                        <span class="w-1 h-1 rounded-full shrink-0" :class="tagDotClass(t.namespace)" />
-                        <span class="truncate">{{ t.name }}</span>
-                      </span>
-                      <span
-                        v-if="item.tags.length > maxCardTags(item.media_type)"
-                        class="text-[10px] leading-[14px] text-ds-muted font-mono whitespace-nowrap shrink-0 px-0.5"
-                      >
-                        +{{ item.tags.length - maxCardTags(item.media_type) }}
-                      </span>
-                    </div>
-
-                    <!-- Footer: Pure 5-Star Rating + Game Play Time (NO file size) -->
-                    <div class="mt-auto pt-1.5 border-t border-ds-hairline flex items-center justify-between gap-2">
-                      <StarRating
-                        :model-value="item.rating"
-                        size="xs"
-                        @change="(val) => store.setItemRating(item.id, val)"
-                      />
-                      <span
-                        v-if="item.media_type === 'game' && (store.isGameRunning(item.id) || formatPlayTime(item.play_time_sec))"
-                        class="inline-flex items-center gap-1 text-[11px] font-mono shrink-0"
-                        :class="store.isGameRunning(item.id) ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-ds-muted'"
-                        :title="store.isGameRunning(item.id) ? '正在运行中' : `已游玩 ${formatPlayTime(item.play_time_sec)}`"
-                      >
-                        <Clock class="w-3 h-3 opacity-80" />
-                        {{ store.isGameRunning(item.id) ? (formatPlayTime(item.play_time_sec) ?? '运行中') : formatPlayTime(item.play_time_sec) }}
-                      </span>
-                    </div>
-                  </div>
-
-                  <!-- Distressed Green Double-Ring Cleared Stamp (Clipped by Card Edge) -->
-                  <ClearedStamp v-if="isGameCleared(item)" :is-dark="isDark" />
-                </article>
+                  :item="item"
+                  :is-dark="isDark"
+                  :batch-mode="store.batchMode"
+                  :batch-selected="batchSelectedSet.has(item.id)"
+                  :is-selected="store.selectedItemId === item.id"
+                  :is-running="store.isGameRunning(item.id)"
+                  :is-comic-reading="openComicTabIds.has(item.id)"
+                  :cover-version="store.coverVersion"
+                  :cover-broken="brokenCoverIds.has(item.id)"
+                  :cover-contained="isCoverContained(item)"
+                  :show-backdrop="hasCoverBackdrop(item)"
+                  :progress-badge="itemProgressBadge(item)"
+                  :episode-badge="videoEpisodeCountBadge(item)"
+                  :novel-badge="novelFormatBadge(item)"
+                  @card-click="handleCardClick"
+                  @card-dbl-click="handleCardDblClick"
+                  @comic-cover-click="handleComicCoverClick"
+                  @cover-load="onCoverLoad"
+                  @cover-error="markCoverBroken"
+                  @set-rating="(id, val) => store.setItemRating(id, val)"
+                />
               </div>
             </main>
 

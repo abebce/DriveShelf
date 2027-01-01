@@ -1,4 +1,4 @@
-import type { MediaType, Tag, TagNamespace } from '../types'
+import type { Item, MediaType, Tag, TagNamespace } from '../types'
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
@@ -165,4 +165,47 @@ export function tagPillClass(ns: string): string {
     return 'bg-teal-500/10 text-teal-700 dark:text-teal-300 border-teal-500/20'
   }
   return 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/20'
+}
+
+export interface CircleGroup {
+  key: string
+  label: string
+  filterTag: string | null
+  isUntagged: boolean
+  items: Item[]
+}
+
+export function groupItemsByCircle(items: readonly Item[]): CircleGroup[] {
+  const map = new Map<string, CircleGroup>()
+  for (const item of items) {
+    const circleTag = item.tags.find((t) => normalizeNamespace(t.namespace) === 'circle')
+    const label = circleTag?.name.trim() || ''
+    const isUntagged = !label
+    const key = isUntagged ? '__untagged__' : `circle:${label.toLowerCase()}`
+    let group = map.get(key)
+    if (!group) {
+      group = {
+        key,
+        label: isUntagged ? '未标记作者' : label,
+        filterTag: isUntagged ? null : `circle:${label}`,
+        isUntagged,
+        items: [],
+      }
+      map.set(key, group)
+    }
+    group.items.push(item)
+  }
+
+  const groups = Array.from(map.values())
+  for (const g of groups) {
+    g.items.sort((a, b) =>
+      a.title.localeCompare(b.title, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' }),
+    )
+  }
+  groups.sort((a, b) => {
+    if (a.isUntagged !== b.isUntagged) return a.isUntagged ? 1 : -1
+    if (a.items.length !== b.items.length) return b.items.length - a.items.length
+    return a.label.localeCompare(b.label, 'zh-Hans-CN', { sensitivity: 'base' })
+  })
+  return groups
 }
