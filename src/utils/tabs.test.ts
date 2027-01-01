@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest'
 import {
   applySplitSnap,
   buildTabStripSegments,
+  equalPaneRatios,
+  insertPaneTab,
   pruneEmptyTabGroups,
+  resolveMultiPaneDropZone,
   resolveNextActiveTabId,
   resolveSplitDropSide,
 } from './tabs'
@@ -98,5 +101,25 @@ describe('comic multi-tab helpers', () => {
       leftTabId: 'c',
       rightTabId: 'b',
     })
+  })
+
+  it('supports Chrome-style immediate float tear-off and edge split snapping', () => {
+    // Still inside tab strip -> reorder only
+    expect(resolveMultiPaneDropZone(600, 30, 40, 1200, 800, 3)).toBeNull()
+    // Pulled just below tab strip -> immediately floats!
+    expect(resolveMultiPaneDropZone(600, 60, 40, 1200, 800, 3)).toBe('float')
+    expect(resolveMultiPaneDropZone(300, 120, 40, 1200, 800, 1)).toBe('float')
+    // Pushed against far left/right edge with 2+ tabs -> edge snap split
+    expect(resolveMultiPaneDropZone(40, 300, 40, 1200, 800, 3)).toBe('left')
+    expect(resolveMultiPaneDropZone(1160, 300, 40, 1200, 800, 3)).toBe('right')
+    // Single tab near edge still floats
+    expect(resolveMultiPaneDropZone(40, 300, 40, 1200, 800, 1)).toBe('float')
+
+    expect(insertPaneTab(['a'], 'b', 'right', 4)).toEqual(['a', 'b'])
+    expect(insertPaneTab(['a', 'b'], 'c', 'center', 4)).toEqual(['a', 'c', 'b'])
+    expect(insertPaneTab(['a', 'b'], 'c', 'left', 4)).toEqual(['c', 'a', 'b'])
+    expect(insertPaneTab(['a', 'b', 'c'], 'd', 'right', 3)).toEqual(['b', 'c', 'd'])
+    expect(equalPaneRatios(3)).toHaveLength(3)
+    expect(equalPaneRatios(3).reduce((s, v) => s + v, 0)).toBeCloseTo(100)
   })
 })

@@ -226,6 +226,8 @@ export interface AudioTrack {
   name: string
   rel_path: string
   abs_path: string
+  ext?: string
+  is_video?: boolean
   subtitle_path: string | null
   subtitles: SubtitleCue[]
 }
@@ -235,6 +237,7 @@ export interface AudioManifest {
   title: string
   cover_abs: string | null
   tracks: AudioTrack[]
+  images?: string[]
 }
 
 export type ComicReadMode = 'single' | 'double' | 'webtoon'
@@ -385,6 +388,47 @@ export interface RatingBucket {
   count: number
 }
 
+export interface CircleQualityStat {
+  media_type: MediaType
+  name: string
+  item_count: number
+  rated_count: number
+  avg_rating: number | null
+  play_time_sec: number
+  cleared_count: number
+  cover_abs: string | null
+}
+
+export interface ShowcaseItem {
+  id: string
+  media_type: MediaType
+  title: string
+  rating: number | null
+  play_time_sec: number
+  is_cleared: boolean
+  cover_abs: string | null
+}
+
+export interface MediaDetailStats {
+  media_type: MediaType
+  cards: number
+  child_volumes: number
+  collection_count: number
+  total_size: number
+  play_time_sec: number
+  cleared_count: number
+  rated_count: number
+  avg_rating: number | null
+  tagged_count: number
+  circle_count: number
+  missing_count: number
+  rating_buckets: RatingBucket[]
+  top_circles: NamedCount[]
+  quality_circles: CircleQualityStat[]
+  top_items: ShowcaseItem[]
+  top_tags: NamedCount[]
+}
+
 export interface LibraryStats {
   total_cards: number
   total_size: number
@@ -394,6 +438,8 @@ export interface LibraryStats {
   total_tagged: number
   total_missing: number
   by_media: MediaTypeStats[]
+  game_stats: MediaDetailStats
+  comic_stats: MediaDetailStats
   rating_buckets: RatingBucket[]
   top_circles: NamedCount[]
   top_tags: NamedCount[]

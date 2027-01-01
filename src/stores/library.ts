@@ -144,6 +144,16 @@ function persistViewPrefs(prefs: SavedViewPrefs) {
   }
 }
 
+const LANDSCAPE_COLS_STORAGE_KEY = 'driveshelf_landscape_columns'
+
+function loadLandscapeColumns(): 4 | 5 {
+  try {
+    return localStorage.getItem(LANDSCAPE_COLS_STORAGE_KEY) === '5' ? 5 : 4
+  } catch {
+    return 4
+  }
+}
+
 export const useLibraryStore = defineStore('library', () => {
   const savedViewPrefs = loadSavedViewPrefs()
   const initialMedia = savedViewPrefs.lastNav
@@ -181,10 +191,20 @@ export const useLibraryStore = defineStore('library', () => {
   const selectedTagFilters = ref<string[]>([...initialState.selectedTagFilters])
   const ratingFilter = ref<RatingFilter>(initialState.ratingFilter)
   const clearedFilter = ref<ClearedFilter>(initialState.clearedFilter)
-  const reviewFilter = ref<ReviewFilter>(initialState.reviewFilter)
-  const untaggedOnly = ref(initialState.untaggedOnly)
+  const reviewFilter = ref<ReviewFilter>('all')
+  const untaggedOnly = ref(false)
   const sortBy = ref<SortOption>(initialState.sortBy)
   const viewMode = ref<'grid' | 'list'>('grid')
+  const landscapeColumns = ref<4 | 5>(loadLandscapeColumns())
+
+  function setLandscapeColumns(cols: 4 | 5) {
+    landscapeColumns.value = cols
+    try {
+      localStorage.setItem(LANDSCAPE_COLS_STORAGE_KEY, String(cols))
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   let switchingNav = false
 
@@ -239,6 +259,7 @@ export const useLibraryStore = defineStore('library', () => {
   const activeAudio = ref<{ manifest: AudioManifest; initialProgress: AudioProgress | null } | null>(
     null,
   )
+  const asmrMinimized = ref(false)
   const activeVideo = ref<{ manifest: VideoManifest; initialProgress: VideoProgress | null } | null>(
     null,
   )
@@ -324,8 +345,8 @@ export const useLibraryStore = defineStore('library', () => {
       sortBy.value = saved.sortBy
       ratingFilter.value = saved.ratingFilter
       clearedFilter.value = saved.clearedFilter
-      reviewFilter.value = saved.reviewFilter
-      untaggedOnly.value = saved.untaggedOnly
+      reviewFilter.value = 'all'
+      untaggedOnly.value = false
       selectedTagFilters.value = [...saved.selectedTagFilters]
       activeVideoCategory.value = saved.activeVideoCategory
       persistViewPrefs({
@@ -894,6 +915,7 @@ export const useLibraryStore = defineStore('library', () => {
         manifest,
         initialProgress: parseAudioProgress(item.progress_json),
       }
+      asmrMinimized.value = false
     } catch (e) {
       showToast(String(e), 'error')
     }
@@ -1372,6 +1394,8 @@ export const useLibraryStore = defineStore('library', () => {
     hasActiveQuickFilters,
     sortBy,
     viewMode,
+    landscapeColumns,
+    setLandscapeColumns,
     batchMode,
     batchSelectedIds,
     showVolumeGroupModal,
@@ -1382,6 +1406,7 @@ export const useLibraryStore = defineStore('library', () => {
     activeComicTabId,
     comicReaderMinimized,
     activeAudio,
+    asmrMinimized,
     activeVideo,
     activeNovel,
     activeCoverCrop,

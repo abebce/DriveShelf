@@ -7,15 +7,11 @@ import {
   Check,
   CheckSquare,
   ChevronDown,
-  Clapperboard,
   Film,
-  FoldVertical,
   Gamepad2,
   GripVertical,
   HardDrive,
   Headphones,
-  Layers,
-  ListFilter,
   Minus,
   Moon,
   Plus,
@@ -24,7 +20,6 @@ import {
   Settings,
   Star,
   Sun,
-  Tv,
   X,
 } from 'lucide-vue-next'
 import AudioPlayerBar from './components/AudioPlayerBar.vue'
@@ -45,7 +40,6 @@ import {
   useLibraryStore,
   type ClearedFilter,
   type RatingFilter,
-  type ReviewFilter,
 } from './stores/library'
 import type { Item, ItemUpdate, MediaType, TagNamespace } from './types'
 import {
@@ -71,27 +65,7 @@ import {
   suggestCollectionTitle,
 } from './utils/reader'
 
-const LANDSCAPE_COLS_STORAGE_KEY = 'driveshelf_landscape_columns'
-
-function loadLandscapeColumns(): 4 | 5 {
-  try {
-    return localStorage.getItem(LANDSCAPE_COLS_STORAGE_KEY) === '5' ? 5 : 4
-  } catch {
-    return 4
-  }
-}
-
 const store = useLibraryStore()
-const landscapeColumns = ref<4 | 5>(loadLandscapeColumns())
-
-function setLandscapeColumns(cols: 4 | 5) {
-  landscapeColumns.value = cols
-  try {
-    localStorage.setItem(LANDSCAPE_COLS_STORAGE_KEY, String(cols))
-  } catch {
-    // ignore storage errors
-  }
-}
 const isDark = ref(true)
 const batchTagNs = ref<TagNamespace>('tag')
 const batchTagInput = ref('')
@@ -179,7 +153,7 @@ const gridLayoutClass = computed(() => {
     return 'ds-unified-grid'
   }
   if (store.activeNav === 'audio') {
-    return landscapeColumns.value === 5 ? 'ds-grid-cols-5' : 'ds-grid-cols-4'
+    return store.landscapeColumns === 5 ? 'ds-grid-cols-5' : 'ds-grid-cols-4'
   }
   return getCoverFrameSpec(store.activeNav).gridClass
 })
@@ -190,13 +164,13 @@ const mainContentWidth = ref(1160)
 let mainResizeObserver: ResizeObserver | null = null
 
 const shelfGapPx = computed(() => {
-  if (store.activeNav === 'game' && landscapeColumns.value === 5) return 14
+  if (store.activeNav === 'game' && store.landscapeColumns === 5) return 14
   return 16
 })
 
 const shelfVisibleCols = computed(() => {
   if (store.activeNav === 'game') {
-    return landscapeColumns.value === 5 ? 5 : 4
+    return store.landscapeColumns === 5 ? 5 : 4
   }
   // 漫画：与原 portrait 网格观感一致，每列最小约 180px
   const gap = 16
@@ -208,14 +182,6 @@ const shelfCssVars = computed(() => ({
   '--shelf-gap': `${shelfGapPx.value}px`,
 }))
 
-const FOLD_SINGLE_STORAGE_KEY = 'driveshelf_fold_single_circle'
-const foldSingleCircle = ref(localStorage.getItem(FOLD_SINGLE_STORAGE_KEY) === '1')
-
-function toggleFoldSingleCircle() {
-  foldSingleCircle.value = !foldSingleCircle.value
-  localStorage.setItem(FOLD_SINGLE_STORAGE_KEY, foldSingleCircle.value ? '1' : '0')
-}
-
 const isCircleRowGrouped = computed(
   () => (store.activeNav === 'comic' || store.activeNav === 'game') && store.sortBy === 'default',
 )
@@ -226,23 +192,24 @@ const circleAuthorGroups = computed(() =>
   isCircleRowGrouped.value ? groupItemsByCircle(store.items) : [],
 )
 
+// 1) 多作品社团/作者：每个社团/作者独占一行横向滚动书架
 const multiItemCircleGroups = computed(() =>
-  foldSingleCircle.value
-    ? circleAuthorGroups.value.filter((g) => g.items.length >= 2)
-    : circleAuthorGroups.value,
+  circleAuthorGroups.value.filter((g) => !g.isUntagged && g.items.length >= 2),
 )
 
-const foldedSingleItems = computed(() => {
-  if (!foldSingleCircle.value) return []
-  return circleAuthorGroups.value
-    .filter((g) => g.items.length < 2)
-    .flatMap((g) => g.items)
-})
+// 2) 单作社团/单本作者：默认折叠收拢成网格，位于「未标记」上方（明确区分 ≠ 未分组）
+const singleCircleItems = computed(() =>
+  circleAuthorGroups.value
+    .filter((g) => !g.isUntagged && g.items.length === 1)
+    .flatMap((g) => g.items),
+)
 
-const foldedSingleGroupCount = computed(() => {
-  if (!foldSingleCircle.value) return 0
-  return circleAuthorGroups.value.filter((g) => g.items.length < 2).length
-})
+// 3) 未标记社团/作者：独立置于最底部
+const untaggedCircleItems = computed(() =>
+  circleAuthorGroups.value
+    .filter((g) => g.isUntagged)
+    .flatMap((g) => g.items),
+)
 
 function applyTheme(dark: boolean) {
   isDark.value = dark
@@ -309,7 +276,6 @@ function selectNav(key: MediaType) {
 }
 
 const showRatingMenu = ref(false)
-const showCleanupFilterMenu = ref(false)
 
 const RATING_LABELS: Record<RatingFilter, string> = {
   all: '评分',
@@ -325,19 +291,8 @@ const RATING_LABELS: Record<RatingFilter, string> = {
 
 const activeRatingLabel = computed(() => RATING_LABELS[store.ratingFilter])
 
-const cleanupFilterCount = computed(
-  () =>
-    (store.untaggedOnly ? 1 : 0) +
-    (store.ratingFilter === 'unrated' ? 1 : 0) +
-    (store.reviewFilter !== 'all' ? 1 : 0),
-)
-
 const isQuickFilterClear = computed(
-  () =>
-    store.ratingFilter === 'all' &&
-    store.clearedFilter === 'all' &&
-    store.reviewFilter === 'all' &&
-    !store.untaggedOnly,
+  () => store.ratingFilter === 'all' && store.clearedFilter === 'all',
 )
 
 function setRatingFilter(val: RatingFilter) {
@@ -349,13 +304,8 @@ function toggleClearedFilter(val: ClearedFilter) {
   store.clearedFilter = store.clearedFilter === val ? 'all' : val
 }
 
-function toggleReviewFilter(val: ReviewFilter) {
-  store.reviewFilter = store.reviewFilter === val ? 'all' : val
-}
-
 function closeFilterMenus() {
   showRatingMenu.value = false
-  showCleanupFilterMenu.value = false
 }
 
 function resetQuickFilters() {
@@ -589,45 +539,50 @@ function videoEpisodeCountBadge(item: Item): string | null {
         </filter>
       </defs>
     </svg>
-    <!-- Left Navigation Sidebar (Tier 1: Deep Charcoal, hosts smooth Tag Drawer below nav items) -->
-    <nav class="w-56 shrink-0 border-r border-ds-hairline bg-ds-sidebar flex flex-col select-none">
-      <!-- Brand Header -->
-      <div class="px-4 py-4 flex items-center gap-2.5 border-b border-ds-hairline shrink-0">
+    <!-- Left Navigation Sidebar -->
+    <nav class="w-52 shrink-0 border-r border-ds-hairline bg-ds-sidebar flex flex-col select-none">
+      <!-- Clean Brand Wordmark (No redundant subtitle) -->
+      <div class="h-14 px-4 flex items-center gap-2.5 shrink-0 border-b border-ds-hairline">
         <div
-          class="w-7 h-7 rounded-lg bg-ds-surface border border-ds-subtle flex items-center justify-center text-ds-accent text-[11px] font-bold tracking-tight"
+          class="w-7 h-7 rounded-lg bg-blue-500/12 text-blue-500 flex items-center justify-center text-[11px] font-bold tracking-tight"
         >
           DS
         </div>
-        <div class="min-w-0">
-          <div class="text-sm font-semibold tracking-tight text-ds-primary leading-tight">DriveShelf</div>
-          <div class="text-[10px] text-ds-muted truncate mt-0.5">
-            {{ store.envInfo?.is_portable ? '便携资源库' : '本地资源库' }}
-          </div>
-        </div>
+        <span class="text-[15px] font-semibold tracking-tight text-ds-primary">DriveShelf</span>
       </div>
 
-      <!-- Primary Media Tabs -->
-      <div class="p-2.5 space-y-1 shrink-0">
+      <!-- Primary Media Tabs (Minimal Linear-style active indicator) -->
+      <div class="px-2 pb-2 space-y-0.5 shrink-0">
         <button
           v-for="item in navItems"
           :key="item.key"
           type="button"
-          class="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-[13px] font-medium transition"
+          class="relative w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-md text-[13px] transition-colors"
           :class="
             store.activeNav === item.key
-              ? 'bg-[var(--accent-soft)] text-ds-accent'
-              : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'
+              ? 'bg-ds-hover text-ds-primary font-medium'
+              : 'text-ds-secondary hover:bg-ds-hover/60 hover:text-ds-primary'
           "
           @click="selectNav(item.key)"
         >
+          <span
+            v-if="store.activeNav === item.key"
+            class="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full bg-ds-accent"
+            aria-hidden="true"
+          />
           <span class="flex items-center gap-2.5 min-w-0">
-            <component :is="item.icon" class="w-4 h-4 shrink-0" />
+            <component
+              :is="item.icon"
+              class="w-4 h-4 shrink-0"
+              :class="store.activeNav === item.key ? 'text-ds-accent' : 'opacity-75'"
+              aria-hidden="true"
+            />
             <span class="truncate">{{ item.label }}</span>
           </span>
           <span
             v-if="store.navCounts[item.key] > 0"
-            class="text-[11px] font-mono"
-            :class="store.activeNav === item.key ? 'text-ds-accent' : 'text-ds-muted'"
+            class="text-[11px] ds-num"
+            :class="store.activeNav === item.key ? 'text-ds-secondary' : 'text-ds-muted'"
           >
             {{ store.navCounts[item.key] }}
           </span>
@@ -687,8 +642,9 @@ function videoEpisodeCountBadge(item: Item): string | null {
         </button>
         <button
           type="button"
-          class="p-2 rounded-lg border border-ds-hairline text-ds-secondary hover:text-ds-primary hover:bg-ds-hover transition shrink-0"
+          class="p-2 rounded-lg border border-ds-hairline text-ds-secondary hover:text-ds-primary hover:bg-ds-hover transition-colors shrink-0"
           :title="isDark ? '切换为浅色主题' : '切换为炭黑暗夜主题'"
+          :aria-label="isDark ? '切换为浅色主题' : '切换为炭黑暗夜主题'"
           @click="applyTheme(!isDark)"
         >
           <Sun v-if="isDark" class="w-4 h-4 text-amber-400" />
@@ -700,52 +656,236 @@ function videoEpisodeCountBadge(item: Item): string | null {
     <!-- Main Column -->
     <div class="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
       <template v-if="store.activeNav === 'stats'">
-        <header class="h-14 px-6 border-b border-ds-hairline bg-ds-sidebar/50 flex items-center shrink-0">
-          <h1 class="text-sm font-semibold text-ds-primary">统计看板</h1>
-        </header>
         <StatsPanel />
       </template>
 
       <template v-else-if="store.activeNav === 'settings'">
-        <header class="h-14 px-6 border-b border-ds-hairline bg-ds-sidebar/50 flex items-center shrink-0">
-          <h1 class="text-sm font-semibold text-ds-primary">设置与资源库</h1>
+        <header class="h-14 px-8 border-b border-ds-hairline flex items-center shrink-0">
+          <h1 class="text-sm font-semibold text-ds-primary">设置</h1>
         </header>
         <SettingsPanel />
       </template>
 
       <template v-else>
-        <!-- Top Toolbar (3-column grid keeps search centered & prevents narrow-window overflow) -->
-        <header class="h-14 px-4 border-b border-ds-hairline bg-ds-sidebar/40 grid grid-cols-[minmax(0,1fr)_minmax(180px,28rem)_minmax(max-content,1fr)] items-center gap-3 shrink-0 select-none">
-          <!-- Left spacer keeps search bar centered -->
-          <div aria-hidden="true" />
+        <!-- Clean Backdrop to Dismiss Rating Dropdown -->
+        <div
+          v-if="showRatingMenu"
+          class="fixed inset-0 z-20"
+          @click="closeFilterMenus"
+        />
 
-          <!-- Center: Search (Title + Personal Review + Tag + RJ Code) -->
-          <div class="w-full min-w-0">
+        <!-- Unified Single-Row Toolbar (Clean recessed segmented filters | Minimal search | Monochrome CTA) -->
+        <header class="relative z-30 min-h-14 px-5 py-2 border-b border-ds-hairline bg-ds-canvas/90 backdrop-blur-sm flex flex-wrap lg:flex-nowrap items-center gap-3 shrink-0 select-none">
+          <!-- Left: Recessed Segmented Filter Group -->
+          <div class="flex items-center gap-2 shrink-0">
+            <div
+              v-if="store.activeNav === 'video'"
+              class="inline-flex items-center rounded-md bg-ds-inset p-0.5"
+              role="group"
+              aria-label="视频分类"
+            >
+              <button
+                type="button"
+                class="px-2.5 py-1 rounded text-xs transition-colors"
+                :class="
+                  store.activeVideoCategory === 'all'
+                    ? 'bg-ds-surface text-ds-primary font-medium shadow-sm'
+                    : 'text-ds-muted hover:text-ds-primary'
+                "
+                @click="store.activeVideoCategory = 'all'"
+              >
+                全部
+              </button>
+              <button
+                type="button"
+                class="px-2.5 py-1 rounded text-xs inline-flex items-center gap-1 transition-colors"
+                :class="
+                  store.activeVideoCategory === 'movie'
+                    ? 'bg-ds-surface text-ds-primary font-medium shadow-sm'
+                    : 'text-ds-muted hover:text-ds-primary'
+                "
+                @click="store.activeVideoCategory = 'movie'"
+              >
+                电影
+              </button>
+              <button
+                type="button"
+                class="px-2.5 py-1 rounded text-xs inline-flex items-center gap-1 transition-colors"
+                :class="
+                  store.activeVideoCategory === 'series'
+                    ? 'bg-ds-surface text-ds-primary font-medium shadow-sm'
+                    : 'text-ds-muted hover:text-ds-primary'
+                "
+                @click="store.activeVideoCategory = 'series'"
+              >
+                电视剧
+              </button>
+            </div>
+
+            <div class="inline-flex items-center rounded-md bg-ds-inset p-0.5 gap-0.5">
+              <button
+                type="button"
+                class="px-2.5 py-1 rounded text-xs whitespace-nowrap transition-colors"
+                :class="
+                  isQuickFilterClear
+                    ? 'bg-ds-surface text-ds-primary font-medium shadow-sm'
+                    : 'text-ds-muted hover:text-ds-primary'
+                "
+                @click="resetQuickFilters"
+              >
+                全部
+              </button>
+
+              <!-- Star Rating Dropdown -->
+              <div class="relative z-30">
+                <button
+                  type="button"
+                  class="px-2.5 py-1 rounded text-xs inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                  :class="
+                    store.ratingFilter !== 'all'
+                      ? 'bg-ds-surface text-ds-accent font-medium shadow-sm'
+                      : 'text-ds-muted hover:text-ds-primary'
+                  "
+                  aria-haspopup="listbox"
+                  :aria-expanded="showRatingMenu"
+                  @click="showRatingMenu = !showRatingMenu"
+                >
+                  <Star
+                    class="w-3 h-3"
+                    :class="store.ratingFilter !== 'all' && store.ratingFilter !== 'unrated' ? 'fill-current' : ''"
+                    aria-hidden="true"
+                  />
+                  <span>{{ activeRatingLabel }}</span>
+                  <X
+                    v-if="store.ratingFilter !== 'all'"
+                    class="w-3 h-3 opacity-75 hover:opacity-100 ml-0.5"
+                    aria-label="清除评分筛选"
+                    @click.stop="setRatingFilter('all')"
+                  />
+                  <ChevronDown v-else class="w-3 h-3 opacity-60" aria-hidden="true" />
+                </button>
+
+                <div
+                  v-if="showRatingMenu"
+                  class="absolute left-0 top-full mt-2 w-40 rounded-lg border border-ds-subtle bg-ds-surface shadow-2xl p-1 space-y-0.5 text-xs"
+                  role="listbox"
+                  aria-label="按评分筛选"
+                >
+                  <button
+                    type="button"
+                    class="w-full px-2.5 py-1.5 rounded-md text-left flex items-center justify-between transition-colors"
+                    :class="store.ratingFilter === 'all' ? 'bg-ds-hover text-ds-primary font-medium' : 'text-ds-secondary hover:bg-ds-hover/70 hover:text-ds-primary'"
+                    @click="setRatingFilter('all')"
+                  >
+                    <span>全部评分</span>
+                    <Check v-if="store.ratingFilter === 'all'" class="w-3.5 h-3.5 text-ds-accent" aria-hidden="true" />
+                  </button>
+
+                  <div class="my-1 border-t border-ds-hairline" />
+                  <button
+                    v-for="opt in ([['4plus', '4 星以上'], ['3plus', '3 星以上']] as const)"
+                    :key="opt[0]"
+                    type="button"
+                    class="w-full px-2.5 py-1.5 rounded-md text-left flex items-center justify-between transition-colors"
+                    :class="store.ratingFilter === opt[0] ? 'bg-ds-hover text-ds-accent font-medium' : 'text-ds-secondary hover:bg-ds-hover/70 hover:text-ds-primary'"
+                    @click="setRatingFilter(opt[0])"
+                  >
+                    <span>{{ opt[1] }}</span>
+                    <Check v-if="store.ratingFilter === opt[0]" class="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+
+                  <div class="my-1 border-t border-ds-hairline" />
+                  <button
+                    v-for="n in ([5, 4, 3, 2, 1] as const)"
+                    :key="n"
+                    type="button"
+                    class="w-full px-2.5 py-1.5 rounded-md text-left flex items-center justify-between transition-colors"
+                    :class="store.ratingFilter === String(n) ? 'bg-ds-hover text-ds-accent font-medium' : 'text-ds-secondary hover:bg-ds-hover/70 hover:text-ds-primary'"
+                    @click="setRatingFilter(String(n) as RatingFilter)"
+                  >
+                    <span class="inline-flex items-center gap-1">
+                      <span class="inline-flex items-center gap-0.5 text-ds-accent" aria-hidden="true">
+                        <Star v-for="s in n" :key="s" class="w-2.5 h-2.5 fill-current" :stroke-width="1.75" />
+                      </span>
+                      <span class="text-ds-muted text-[11px] ds-num">{{ n }}</span>
+                    </span>
+                    <Check v-if="store.ratingFilter === String(n)" class="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+
+                  <div class="my-1 border-t border-ds-hairline" />
+                  <button
+                    type="button"
+                    class="w-full px-2.5 py-1.5 rounded-md text-left flex items-center justify-between transition-colors"
+                    :class="store.ratingFilter === 'unrated' ? 'bg-ds-hover text-ds-primary font-medium' : 'text-ds-secondary hover:bg-ds-hover/70 hover:text-ds-primary'"
+                    @click="setRatingFilter('unrated')"
+                  >
+                    <span>未评分</span>
+                    <Check v-if="store.ratingFilter === 'unrated'" class="w-3.5 h-3.5 text-ds-accent" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+
+              <!-- Game-Only Cleared Status -->
+              <template v-if="store.activeNav === 'game'">
+                <span class="h-3.5 w-px bg-ds-hairline mx-0.5" aria-hidden="true" />
+                <button
+                  type="button"
+                  class="px-2.5 py-1 rounded text-xs whitespace-nowrap transition-colors"
+                  :class="
+                    store.clearedFilter === 'cleared'
+                      ? 'bg-ds-surface text-emerald-700 dark:text-emerald-400 font-medium shadow-sm'
+                      : 'text-ds-muted hover:text-ds-primary'
+                  "
+                  @click="toggleClearedFilter('cleared')"
+                >
+                  已通关
+                </button>
+                <button
+                  type="button"
+                  class="px-2.5 py-1 rounded text-xs whitespace-nowrap transition-colors"
+                  :class="
+                    store.clearedFilter === 'uncleared'
+                      ? 'bg-ds-surface text-ds-primary font-medium shadow-sm'
+                      : 'text-ds-muted hover:text-ds-primary'
+                  "
+                  @click="toggleClearedFilter('uncleared')"
+                >
+                  未通关
+                </button>
+              </template>
+            </div>
+          </div>
+
+          <!-- Center: Quiet Search Input -->
+          <div class="flex-1 min-w-[160px] max-w-md mx-auto">
             <div class="relative w-full">
-              <Search class="w-3.5 h-3.5 text-ds-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search class="w-3.5 h-3.5 text-ds-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
               <input
                 v-model="store.searchQuery"
-                placeholder="搜索标题、我的评价、Tag 或 RJ 编号..."
-                class="w-full pl-8 pr-7 py-1.5 rounded-lg border border-ds-subtle bg-ds-inset text-xs text-ds-primary placeholder-ds-muted focus:outline-none focus:border-ds-accent focus:ring-1 focus:ring-[var(--accent-ring)] transition"
+                autocomplete="off"
+                placeholder="搜索…"
+                aria-label="搜索资源"
+                class="w-full pl-8 pr-7 py-1.5 rounded-md bg-ds-inset border border-transparent hover:border-ds-hairline focus:border-ds-subtle text-xs text-ds-primary placeholder-ds-muted transition-colors"
                 @input="onSearchInput"
               />
               <button
                 v-if="store.searchQuery"
                 type="button"
-                class="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-ds-muted hover:text-ds-primary"
+                aria-label="清空搜索"
+                class="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-ds-muted hover:text-ds-primary transition-colors"
                 @click="clearSearch"
               >
-                <X class="w-3.5 h-3.5" />
+                <X class="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             </div>
           </div>
 
-          <!-- Right: Sort, Batch Tagging, View Mode, Scan -->
-          <div class="flex items-center gap-1.5 justify-self-end shrink-0">
-            <!-- Sort (No File Size option) -->
+          <!-- Right: Sort, Batch, Monochrome Refresh CTA -->
+          <div class="flex items-center gap-1.5 shrink-0 ml-auto lg:ml-0">
             <select
               v-model="store.sortBy"
-              class="px-2.5 py-1.5 rounded-lg border border-ds-subtle bg-ds-surface text-xs text-ds-primary focus:outline-none focus:border-ds-accent"
+              aria-label="排序方式"
+              class="px-2.5 py-1.5 rounded-lg bg-ds-surface hover:bg-ds-hover text-xs text-ds-primary focus:border-ds-accent transition-colors"
             >
               <template v-if="store.activeNav === 'comic'">
                 <option value="default">默认排序</option>
@@ -767,356 +907,32 @@ function videoEpisodeCountBadge(item: Item): string | null {
               </template>
             </select>
 
-            <!-- Fold Single-Work Authors/Circles Toggle (Comic & Game Default Sort) -->
-            <button
-              v-if="isCircleRowGrouped"
-              type="button"
-              class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap transition"
-              :class="
-                foldSingleCircle
-                  ? 'bg-[var(--accent-soft)] text-ds-accent border-ds-accent/35'
-                  : 'border-ds-subtle text-ds-secondary hover:text-ds-primary hover:bg-ds-hover'
-              "
-              :title="
-                foldSingleCircle
-                  ? '点击恢复每个作者/社团独占一行'
-                  : '将只有 1 部作品的作者/社团收拢到下方普通网格'
-              "
-              @click="toggleFoldSingleCircle"
-            >
-              <FoldVertical class="w-3.5 h-3.5" />
-              <span class="hidden xl:inline">{{ store.activeNav === 'game' ? '折叠单作' : '折叠单本' }}</span>
-            </button>
-
-            <!-- Batch Multi-Select Toggle -->
             <button
               type="button"
-              class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition"
+              class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors"
               :class="
                 store.batchMode
-                  ? 'bg-[var(--accent-soft)] text-ds-accent border-ds-accent/35'
-                  : 'border-ds-subtle text-ds-secondary hover:text-ds-primary hover:bg-ds-hover'
+                  ? 'bg-[var(--accent-soft)] text-ds-accent'
+                  : 'bg-ds-surface text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'
               "
-              title="多选批量添加/移除 Tag"
+              title="批量打标"
               @click="store.toggleBatchMode()"
             >
-              <CheckSquare class="w-3.5 h-3.5" />
-              <span class="hidden lg:inline">批量打标</span>
+              <CheckSquare class="w-3.5 h-3.5" aria-hidden="true" />
+              <span class="hidden xl:inline">批量</span>
             </button>
 
-            <!-- Card Density Toggle (Game & ASMR only: 4 or 5 per row) -->
-            <div
-              v-if="store.activeNav === 'game' || store.activeNav === 'audio'"
-              class="flex rounded-lg border border-ds-subtle overflow-hidden bg-ds-surface"
-              title="调整每行卡片数量"
-            >
-              <button
-                type="button"
-                class="px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition"
-                :class="landscapeColumns === 4 ? 'bg-[var(--accent-soft)] text-ds-accent' : 'text-ds-muted hover:text-ds-primary hover:bg-ds-hover'"
-                title="一行 4 张（大卡片）"
-                @click="setLandscapeColumns(4)"
-              >
-                4列
-              </button>
-              <button
-                type="button"
-                class="px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition"
-                :class="landscapeColumns === 5 ? 'bg-[var(--accent-soft)] text-ds-accent' : 'text-ds-muted hover:text-ds-primary hover:bg-ds-hover'"
-                title="一行 5 张（小卡片）"
-                @click="setLandscapeColumns(5)"
-              >
-                5列
-              </button>
-            </div>
-
-            <!-- Refresh Current Page (Scan + Auto Title/Review/Author Cleanup) -->
             <button
               type="button"
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-ds-accent hover:bg-ds-accent-hover text-white text-xs font-medium disabled:opacity-55 transition"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md ds-btn-primary text-xs font-medium whitespace-nowrap disabled:opacity-55 transition-colors"
               :disabled="store.scanning"
-              title="仅刷新当前页面对应资源库，并自动整理标题、评价与作者标签（绝不改硬盘文件）"
               @click="store.scanAll(store.activeNav)"
             >
-              <RefreshCw class="w-3.5 h-3.5" :class="store.scanning ? 'animate-spin' : ''" />
-              <span class="hidden md:inline">{{ store.scanning ? (store.scanProgressText || '刷新中') : '刷新' }}</span>
+              <RefreshCw class="w-3.5 h-3.5" :class="store.scanning ? 'animate-spin' : ''" aria-hidden="true" />
+              <span class="hidden sm:inline">{{ store.scanning ? (store.scanProgressText || '刷新中…') : '刷新' }}</span>
             </button>
           </div>
         </header>
-
-        <!-- Clean Sub-Filter Strip: Video Category (Single Source of Truth) + Quick Rating/Status Filters -->
-        <div class="px-4 py-2 border-b border-ds-hairline bg-ds-canvas flex flex-wrap items-center gap-1.5 shrink-0 select-none">
-          <!-- Single Video Category Switcher -->
-          <div
-            v-if="store.activeNav === 'video'"
-            class="inline-flex items-center rounded-lg border border-ds-subtle bg-ds-surface p-0.5 mr-2"
-          >
-            <button
-              type="button"
-              class="px-2.5 py-1 rounded-md text-xs font-medium transition"
-              :class="
-                store.activeVideoCategory === 'all'
-                  ? 'bg-[var(--accent-soft)] text-ds-accent'
-                  : 'text-ds-secondary hover:text-ds-primary'
-              "
-              @click="store.activeVideoCategory = 'all'"
-            >
-              全部视频
-            </button>
-            <button
-              type="button"
-              class="px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1 transition"
-              :class="
-                store.activeVideoCategory === 'movie'
-                  ? 'bg-[var(--accent-soft)] text-ds-accent'
-                  : 'text-ds-secondary hover:text-ds-primary'
-              "
-              @click="store.activeVideoCategory = 'movie'"
-            >
-              <Clapperboard class="w-3 h-3" />
-              电影
-            </button>
-            <button
-              type="button"
-              class="px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1 transition"
-              :class="
-                store.activeVideoCategory === 'series'
-                  ? 'bg-[var(--accent-soft)] text-ds-accent'
-                  : 'text-ds-secondary hover:text-ds-primary'
-              "
-              @click="store.activeVideoCategory = 'series'"
-            >
-              <Tv class="w-3 h-3" />
-              电视剧
-            </button>
-          </div>
-
-          <!-- Clean Backdrop to Dismiss Filter Dropdowns -->
-          <div
-            v-if="showRatingMenu || showCleanupFilterMenu"
-            class="fixed inset-0 z-20"
-            @click="closeFilterMenus"
-          />
-
-          <!-- All Pill -->
-          <button
-            type="button"
-            class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition"
-            :class="
-              isQuickFilterClear
-                ? 'border-ds-accent/40 bg-[var(--accent-soft)] text-ds-accent'
-                : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
-            "
-            @click="resetQuickFilters"
-          >
-            全部
-          </button>
-
-          <!-- Star Rating Dropdown (Exact 1-5, 4+, 3+, Unrated) -->
-          <div class="relative z-30">
-            <button
-              type="button"
-              class="px-2.5 py-1 rounded-full text-[11px] font-medium border inline-flex items-center gap-1 transition"
-              :class="
-                store.ratingFilter !== 'all'
-                  ? 'border-amber-500/45 bg-amber-500/15 text-amber-600 dark:text-amber-300'
-                  : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
-              "
-              @click="showCleanupFilterMenu = false; showRatingMenu = !showRatingMenu"
-            >
-              <Star
-                class="w-3 h-3"
-                :class="store.ratingFilter !== 'all' && store.ratingFilter !== 'unrated' ? 'fill-amber-400 text-amber-400' : ''"
-              />
-              <span>{{ activeRatingLabel }}</span>
-              <X
-                v-if="store.ratingFilter !== 'all'"
-                class="w-3 h-3 opacity-75 hover:opacity-100 ml-0.5"
-                @click.stop="setRatingFilter('all')"
-              />
-              <ChevronDown v-else class="w-3 h-3 opacity-65" />
-            </button>
-
-            <div
-              v-if="showRatingMenu"
-              class="absolute left-0 top-full mt-1.5 w-44 rounded-xl border border-ds-subtle bg-ds-surface shadow-2xl p-1.5 space-y-0.5 text-xs"
-            >
-              <button
-                type="button"
-                class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
-                :class="store.ratingFilter === 'all' ? 'bg-[var(--accent-soft)] text-ds-accent font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
-                @click="setRatingFilter('all')"
-              >
-                <span>全部评分</span>
-                <Check v-if="store.ratingFilter === 'all'" class="w-3.5 h-3.5" />
-              </button>
-
-              <div class="my-1 border-t border-ds-hairline" />
-              <div class="px-2 py-0.5 text-[10px] text-ds-muted">快捷区间</div>
-              <button
-                v-for="opt in ([['4plus', '4 星以上'], ['3plus', '3 星以上']] as const)"
-                :key="opt[0]"
-                type="button"
-                class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
-                :class="store.ratingFilter === opt[0] ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300 font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
-                @click="setRatingFilter(opt[0])"
-              >
-                <span>{{ opt[1] }}</span>
-                <Check v-if="store.ratingFilter === opt[0]" class="w-3.5 h-3.5" />
-              </button>
-
-              <div class="my-1 border-t border-ds-hairline" />
-              <div class="px-2 py-0.5 text-[10px] text-ds-muted">精确星级</div>
-              <button
-                v-for="n in ([5, 4, 3, 2, 1] as const)"
-                :key="n"
-                type="button"
-                class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
-                :class="store.ratingFilter === String(n) ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300 font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
-                @click="setRatingFilter(String(n) as RatingFilter)"
-              >
-                <span class="inline-flex items-center gap-1">
-                  <span class="text-amber-400 tracking-tighter text-[11px]">{{ '★'.repeat(n) }}</span>
-                  <span class="text-ds-muted text-[11px]">{{ n }} 星</span>
-                </span>
-                <Check v-if="store.ratingFilter === String(n)" class="w-3.5 h-3.5" />
-              </button>
-
-              <div class="my-1 border-t border-ds-hairline" />
-              <button
-                type="button"
-                class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
-                :class="store.ratingFilter === 'unrated' ? 'bg-[var(--accent-soft)] text-ds-accent font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
-                @click="setRatingFilter('unrated')"
-              >
-                <span>未评分</span>
-                <Check v-if="store.ratingFilter === 'unrated'" class="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-
-          <!-- Game-Only Cleared Status Pills (linked directly to green stamp) -->
-          <template v-if="store.activeNav === 'game'">
-            <span class="h-3.5 w-px bg-ds-hairline mx-0.5" />
-            <button
-              type="button"
-              class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition"
-              :class="
-                store.clearedFilter === 'cleared'
-                  ? 'border-emerald-700/45 bg-emerald-700/15 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-600/20 dark:text-emerald-300'
-                  : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
-              "
-              @click="toggleClearedFilter('cleared')"
-            >
-              已通关
-            </button>
-            <button
-              type="button"
-              class="px-2.5 py-1 rounded-full text-[11px] font-medium border transition"
-              :class="
-                store.clearedFilter === 'uncleared'
-                  ? 'border-ds-accent/40 bg-[var(--accent-soft)] text-ds-accent'
-                  : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
-              "
-              @click="toggleClearedFilter('uncleared')"
-            >
-              未通关
-            </button>
-          </template>
-
-          <!-- Right Group: Low-frequency Cleanup Filters + Comic Auto-Group -->
-          <div class="ml-auto flex items-center gap-1.5">
-            <div class="relative z-30">
-              <button
-                type="button"
-                class="px-2.5 py-1 rounded-full text-[11px] font-medium border inline-flex items-center gap-1 transition"
-                :class="
-                  cleanupFilterCount > 0
-                    ? 'border-ds-accent/40 bg-[var(--accent-soft)] text-ds-accent'
-                    : 'border-ds-hairline text-ds-secondary hover:border-ds-subtle hover:text-ds-primary'
-                "
-                title="按缺少标签、缺少评分或评语状态筛选，方便批量整理"
-                @click="showRatingMenu = false; showCleanupFilterMenu = !showCleanupFilterMenu"
-              >
-                <ListFilter class="w-3 h-3" />
-                <span>待整理</span>
-                <span
-                  v-if="cleanupFilterCount > 0"
-                  class="px-1 leading-tight rounded-full bg-ds-accent text-white text-[10px] font-mono"
-                >
-                  {{ cleanupFilterCount }}
-                </span>
-                <ChevronDown class="w-3 h-3 opacity-65" />
-              </button>
-
-              <div
-                v-if="showCleanupFilterMenu"
-                class="absolute right-0 top-full mt-1.5 w-48 rounded-xl border border-ds-subtle bg-ds-surface shadow-2xl p-1.5 space-y-0.5 text-xs"
-              >
-                <div class="px-2 py-1 text-[10px] text-ds-muted">筛选缺少资料的作品</div>
-                <button
-                  type="button"
-                  class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
-                  :class="store.untaggedOnly ? 'bg-[var(--accent-soft)] text-ds-accent font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
-                  @click="store.untaggedOnly = !store.untaggedOnly"
-                >
-                  <span>还没打标签</span>
-                  <Check v-if="store.untaggedOnly" class="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
-                  :class="store.ratingFilter === 'unrated' ? 'bg-[var(--accent-soft)] text-ds-accent font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
-                  @click="store.ratingFilter = store.ratingFilter === 'unrated' ? 'all' : 'unrated'"
-                >
-                  <span>还没评分</span>
-                  <Check v-if="store.ratingFilter === 'unrated'" class="w-3.5 h-3.5" />
-                </button>
-                <div class="my-1 border-t border-ds-hairline" />
-                <button
-                  type="button"
-                  class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
-                  :class="store.reviewFilter === 'no_review' ? 'bg-[var(--accent-soft)] text-ds-accent font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
-                  @click="toggleReviewFilter('no_review')"
-                >
-                  <span>没写评语</span>
-                  <Check v-if="store.reviewFilter === 'no_review'" class="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  class="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition"
-                  :class="store.reviewFilter === 'has_review' ? 'bg-[var(--accent-soft)] text-ds-accent font-medium' : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'"
-                  @click="toggleReviewFilter('has_review')"
-                >
-                  <span>已写评语</span>
-                  <Check v-if="store.reviewFilter === 'has_review'" class="w-3.5 h-3.5" />
-                </button>
-                <template v-if="cleanupFilterCount > 0">
-                  <div class="my-1 border-t border-ds-hairline" />
-                  <button
-                    type="button"
-                    class="w-full px-2.5 py-1 rounded-lg text-center text-[11px] text-ds-muted hover:text-ds-primary hover:bg-ds-hover transition"
-                    @click="store.untaggedOnly = false; store.reviewFilter = 'all'; if (store.ratingFilter === 'unrated') store.ratingFilter = 'all'; closeFilterMenus()"
-                  >
-                    清空待整理筛选
-                  </button>
-                </template>
-              </div>
-            </div>
-
-            <!-- Comic-only quick entry to Smart Multi-Volume Auto Grouping -->
-            <button
-              v-if="store.activeNav === 'comic'"
-              type="button"
-              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border border-sky-500/35 bg-sky-500/10 text-sky-600 dark:text-sky-300 hover:bg-sky-500/20 transition"
-              title="自动识别同系列分卷与可追加的新卷，一键合并为合集卡片（绝不移动硬盘文件）"
-              @click="store.showVolumeGroupModal = true"
-            >
-              <Layers class="w-3 h-3" />
-              自动识别分卷
-            </button>
-          </div>
-        </div>
 
         <!-- Active Tag Filter Pills (Clean display, no English prefix) -->
         <div
@@ -1313,25 +1129,59 @@ function videoEpisodeCountBadge(item: Item): string | null {
                     />
                   </CircleShelfRow>
 
-                  <!-- Folded Single-Item Authors / Circles Section -->
-                  <section v-if="foldedSingleItems.length > 0" class="pt-2 space-y-2">
-                    <div class="flex items-center gap-2 px-0.5 text-xs text-ds-muted select-none">
-                      <span class="font-medium text-ds-secondary">
-                        {{ store.activeNav === 'game' ? '单作社团 / 未分组' : '单本作者 / 未分组' }}
+                  <!-- Tier 2 (Always folded by default): Single-Work Circles / Authors (Distinct from Untagged) -->
+                  <section v-if="singleCircleItems.length > 0" class="pt-4 space-y-3">
+                    <div class="flex items-center gap-2 min-w-0 select-none">
+                      <span class="inline-flex items-center px-2.5 py-1 rounded-md bg-[var(--accent-soft)] text-ds-accent text-xs font-medium shrink-0">
+                        {{ store.activeNav === 'game' ? '单作社团' : '单本作者' }}
                       </span>
-                      <span class="font-mono text-[11px]">
-                        {{ foldedSingleItems.length }} {{ circleShelfUnitLabel }}
+                      <span class="text-[11px] ds-num text-ds-muted shrink-0">
+                        {{ singleCircleItems.length }}
                       </span>
-                      <span
-                        v-if="foldedSingleGroupCount > 1"
-                        class="text-[11px] opacity-75"
-                      >
-                        （共 {{ foldedSingleGroupCount }} 组已收拢）
-                      </span>
+                      <span class="flex-1 h-px bg-ds-hairline min-w-[16px]" aria-hidden="true" />
                     </div>
                     <div :class="gridLayoutClass">
                       <MediaCard
-                        v-for="item in foldedSingleItems"
+                        v-for="item in singleCircleItems"
+                        :key="item.id"
+                        :item="item"
+                        :is-dark="isDark"
+                        :batch-mode="store.batchMode"
+                        :batch-selected="batchSelectedSet.has(item.id)"
+                        :is-selected="store.selectedItemId === item.id"
+                        :is-running="store.isGameRunning(item.id)"
+                        :is-comic-reading="openComicTabIds.has(item.id)"
+                        :cover-version="store.coverVersion"
+                        :cover-broken="brokenCoverIds.has(item.id)"
+                        :cover-contained="isCoverContained(item)"
+                        :show-backdrop="hasCoverBackdrop(item)"
+                        :progress-badge="itemProgressBadge(item)"
+                        :episode-badge="videoEpisodeCountBadge(item)"
+                        :novel-badge="novelFormatBadge(item)"
+                        @card-click="handleCardClick"
+                        @card-dbl-click="handleCardDblClick"
+                        @comic-cover-click="handleComicCoverClick"
+                        @cover-load="onCoverLoad"
+                        @cover-error="markCoverBroken"
+                        @set-rating="(id, val) => store.setItemRating(id, val)"
+                      />
+                    </div>
+                  </section>
+
+                  <!-- Tier 3 (Bottom): Untagged / Unlabeled Items (Distinct from Single-Work Circles) -->
+                  <section v-if="untaggedCircleItems.length > 0" class="pt-4 space-y-3">
+                    <div class="flex items-center gap-2 min-w-0 select-none">
+                      <span class="inline-flex items-center px-2.5 py-1 rounded-md bg-ds-inset text-ds-muted text-xs font-medium shrink-0">
+                        {{ store.activeNav === 'game' ? '未标记社团' : '未标记作者' }}
+                      </span>
+                      <span class="text-[11px] ds-num text-ds-muted shrink-0">
+                        {{ untaggedCircleItems.length }}
+                      </span>
+                      <span class="flex-1 h-px bg-ds-hairline min-w-[16px]" aria-hidden="true" />
+                    </div>
+                    <div :class="gridLayoutClass">
+                      <MediaCard
+                        v-for="item in untaggedCircleItems"
                         :key="item.id"
                         :item="item"
                         :is-dark="isDark"
@@ -1415,7 +1265,7 @@ function videoEpisodeCountBadge(item: Item): string | null {
               <div class="flex items-center gap-1.5 ml-auto flex-wrap">
                 <select
                   v-model="batchTagNs"
-                  class="px-2 py-1.5 rounded-lg border border-ds-subtle bg-ds-inset text-xs text-ds-primary focus:outline-none focus:border-ds-accent"
+                  class="px-2 py-1.5 rounded-lg border border-ds-subtle bg-ds-inset text-xs text-ds-primary focus:border-ds-accent"
                 >
                   <option value="circle">社团/作者</option>
                   <option v-if="store.activeNav === 'game'" value="series">系列</option>
@@ -1425,8 +1275,8 @@ function videoEpisodeCountBadge(item: Item): string | null {
                 <div class="relative">
                   <input
                     v-model="batchTagInput"
-                    :placeholder="`输入或选择${batchTagNsLabel}...`"
-                    class="w-44 px-2.5 py-1.5 rounded-lg border border-ds-subtle bg-ds-inset text-xs text-ds-primary placeholder-ds-muted focus:outline-none focus:border-ds-accent"
+                    :placeholder="`输入或选择${batchTagNsLabel}…`"
+                    class="w-44 px-2.5 py-1.5 rounded-lg border border-ds-subtle bg-ds-inset text-xs text-ds-primary placeholder-ds-muted focus:border-ds-accent"
                     @focus="batchDropdownOpen = true"
                     @click="batchDropdownOpen = true"
                     @input="batchDropdownOpen = true"
@@ -1521,13 +1371,15 @@ function videoEpisodeCountBadge(item: Item): string | null {
         @close-all="store.closeAllComicTabs"
       />
 
-      <!-- Persistent Minimal ASMR Audio Bar -->
+      <!-- Format-Aware ASMR Theater + Seamless Background Audio Bar -->
       <AudioPlayerBar
         v-if="store.activeAudio"
         :manifest="store.activeAudio.manifest"
         :initial-progress="store.activeAudio.initialProgress"
         :cover-version="store.coverVersion"
-        @close="store.activeAudio = null"
+        :minimized="store.asmrMinimized"
+        @update:minimized="(v) => (store.asmrMinimized = v)"
+        @close="store.activeAudio = null; store.asmrMinimized = false"
         @save-progress="(p) => store.activeAudio && store.saveItemProgress(store.activeAudio.manifest.item_id, p)"
         @open-external="store.openExternalFile"
       />
@@ -1542,7 +1394,7 @@ function videoEpisodeCountBadge(item: Item): string | null {
       :initial-cover-size="coverSizes[store.selectedItem.id] ?? null"
       :locale-emulator-configured="Boolean(store.config.locale_emulator_path.trim())"
       :is-running="store.isGameRunning(store.selectedItem.id)"
-      :suppressed="Boolean((store.comicTabs.length > 0 && !store.comicReaderMinimized) || store.activeNovel || store.activeVideo || store.showVolumeGroupModal || store.activeCoverCrop || showMergeModal)"
+      :suppressed="Boolean((store.comicTabs.length > 0 && !store.comicReaderMinimized) || (store.activeAudio && !store.asmrMinimized) || store.activeNovel || store.activeVideo || store.showVolumeGroupModal || store.activeCoverCrop || showMergeModal)"
       :load-executables="store.listGameExecutables"
       :load-comic-volumes="store.getComicVolumes"
       :load-comic-folder-volumes="store.listComicFolderVolumes"
@@ -1620,8 +1472,8 @@ function videoEpisodeCountBadge(item: Item): string | null {
             <label class="text-ds-secondary font-medium">合集卡片标题</label>
             <input
               v-model="mergeTitleInput"
-              placeholder="输入合集书名..."
-              class="w-full px-3 py-2 rounded-lg border border-ds-subtle bg-ds-inset text-sm text-ds-primary focus:outline-none focus:border-ds-accent"
+              placeholder="输入合集书名…"
+              class="w-full px-3 py-2 rounded-lg border border-ds-subtle bg-ds-inset text-sm text-ds-primary focus:border-ds-accent"
               @keydown.enter.prevent="confirmMergeCollection"
             />
           </div>
@@ -1641,7 +1493,7 @@ function videoEpisodeCountBadge(item: Item): string | null {
             :disabled="mergingCollection || !mergeTitleInput.trim()"
             @click="confirmMergeCollection"
           >
-            {{ mergingCollection ? '合并中...' : '确认合并' }}
+            {{ mergingCollection ? '合并中…' : '确认合并' }}
           </button>
         </footer>
       </div>
@@ -1691,7 +1543,9 @@ function videoEpisodeCountBadge(item: Item): string | null {
     <!-- Toast (Automatically shifts up to avoid overlapping Bottom Bars!) -->
     <div
       v-if="store.toast"
-      class="fixed right-5 z-[60] px-4 py-2.5 rounded-lg shadow-xl text-xs font-medium text-white border border-white/10 transition-all"
+      role="status"
+      aria-live="polite"
+      class="fixed right-5 z-[60] px-4 py-2.5 rounded-lg shadow-xl text-xs font-medium text-white border border-white/10 transition-[opacity,transform]"
       :class="[
         store.activeAudio && store.comicTabs.length > 0 && store.comicReaderMinimized
           ? 'bottom-36'

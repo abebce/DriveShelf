@@ -23,8 +23,9 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 pub const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "ts"];
 pub const AUDIO_EXTS: &[&str] = &[
-    "mp3", "flac", "wav", "m4a", "ogg", "opus", "aac", "wma", "mp4", "m4v", "webm",
+    "mp3", "flac", "wav", "m4a", "ogg", "opus", "aac", "wma", "mp4", "m4v", "webm", "mkv", "mov",
 ];
+pub const ASMR_VIDEO_EXTS: &[&str] = &["mp4", "m4v", "webm", "mkv", "mov"];
 
 static LRC_TS_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]").unwrap());
@@ -35,6 +36,12 @@ static VTT_RANGE_RE: Lazy<Regex> = Lazy::new(|| {
 static SE_EP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)S(\d{1,2})E(\d{1,3})").unwrap());
 static CN_EP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"第\s*(\d{1,3})\s*[集话話期]").unwrap());
 static EP_NUM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\bEP?\.?\s*(\d{1,3})\b").unwrap());
+static SUB_LANG_SUFFIX_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:[\s._\-]*(?:\[(?:中文|汉化|字幕|简中|繁中|chs|cht|zh|cn|jp|ja|sub)\]|[\(（](?:中文|汉化|字幕|chs|cht|zh|cn|jp|ja)[\)）]|\.(?:chs|cht|zh|cn|zh-cn|zh-tw|jp|ja|ja-jp|en)))\s*$")
+        .unwrap()
+});
+static TRACK_NUM_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)(?:^|[\s_\-\[\(])(?:track|tr|cd|vol|ep|第)?[\s._\-]*(\d{1,3})(?:$|[\s_\-\]\).話话期回]|[^\d])").unwrap());
 
 #[derive(Debug, Clone)]
 pub enum CachedVolumeSource {
@@ -64,6 +71,152 @@ pub enum CachedComicSource {
 }
 
 const MAX_CACHED_COMICS: usize = 30;
+const MAX_OPEN_ARCHIVES: usize = 8;
+const MAX_PAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct ComicPagePool {
+    archives: HashMap<PathBuf, zip::ZipArchive<File>>,
+    archive_order: VecDeque<PathBuf>,
+    pages: HashMap<(String, usize), (Vec<u8>, &'static str)>,
+    page_order: VecDeque<(String, usize)>,
+    total_bytes: usize,
+}
+
+impl ComicPagePool {
+    pub fn read_page(
+        &mut self,
+        item_id: &str,
+        source: &CachedComicSource,
+        page_index: usize,
+    ) -> Result<(Vec<u8>, &'static str), String> {
+        let key = (item_id.to_string(), page_index);
+        if let Some((bytes, mime)) = self.pages.get(&key) {
+            let result = (bytes.clone(), *mime);
+            self.page_order.retain(|k| k != &key);
+            self.page_order.push_back(key);
+            return Ok(result);
+        }
+
+        let (bytes, mime) = match source {
+            CachedComicSource::Folder(files) => {
+                let path = files
+                    .get(page_index)
+                    .ok_or_else(|| format!("页码越界: {page_index}"))?;
+                let data = fs::read(path).map_err(|e| format!("读取图片失败: {e}"))?;
+                (data, mime_for_path(&path.to_string_lossy()))
+            }
+            CachedComicSource::Zip {
+                archive_path,
+                entries,
+            } => {
+                let name = entries
+                    .get(page_index)
+                    .ok_or_else(|| format!("页码越界: {page_index}"))?;
+                self.read_from_pooled_zip(archive_path, name)?
+            }
+            CachedComicSource::MultiVolume(volumes) => {
+                let vol = volumes
+                    .iter()
+                    .find(|v| page_index >= v.start_page && page_index < v.start_page + v.page_count)
+                    .ok_or_else(|| format!("页码越界: {page_index}"))?;
+                let local_idx = page_index - vol.start_page;
+                match &vol.source {
+                    CachedVolumeSource::Folder(files) => {
+                        let path = files
+                            .get(local_idx)
+                            .ok_or_else(|| format!("卷内页码越界: {local_idx}"))?;
+                        let data = fs::read(path).map_err(|e| format!("读取图片失败: {e}"))?;
+                        (data, mime_for_path(&path.to_string_lossy()))
+                    }
+                    CachedVolumeSource::Zip {
+                        archive_path,
+                        entries,
+                    } => {
+                        let name = entries
+                            .get(local_idx)
+                            .ok_or_else(|| format!("卷内页码越界: {local_idx}"))?;
+                        self.read_from_pooled_zip(archive_path, name)?
+                    }
+                }
+            }
+        };
+
+        self.insert_page_bytes(key, bytes.clone(), mime);
+        Ok((bytes, mime))
+    }
+
+    fn read_from_pooled_zip(
+        &mut self,
+        archive_path: &Path,
+        entry_name: &str,
+    ) -> Result<(Vec<u8>, &'static str), String> {
+        let path_key = archive_path.to_path_buf();
+        if !self.archives.contains_key(&path_key) {
+            let file = File::open(archive_path).map_err(|e| format!("打开压缩包失败: {e}"))?;
+            let archive =
+                zip::ZipArchive::new(file).map_err(|e| format!("解析 ZIP 失败: {e}"))?;
+            self.archives.insert(path_key.clone(), archive);
+        }
+        self.archive_order.retain(|p| p != &path_key);
+        self.archive_order.push_back(path_key.clone());
+        while self.archive_order.len() > MAX_OPEN_ARCHIVES {
+            if let Some(evicted) = self.archive_order.pop_front() {
+                self.archives.remove(&evicted);
+            }
+        }
+
+        let archive = self
+            .archives
+            .get_mut(&path_key)
+            .ok_or_else(|| "无法获取 ZIP 句柄".to_string())?;
+        let mut entry = archive
+            .by_name(entry_name)
+            .map_err(|e| format!("读取压缩包内页面失败: {e}"))?;
+        let mut buf = Vec::with_capacity(entry.size() as usize);
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("解压页面字节失败: {e}"))?;
+        Ok((buf, mime_for_path(entry_name)))
+    }
+
+    fn insert_page_bytes(&mut self, key: (String, usize), bytes: Vec<u8>, mime: &'static str) {
+        let size = bytes.len();
+        if size > MAX_PAGE_CACHE_BYTES / 2 {
+            return;
+        }
+        if let Some((old, _)) = self.pages.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            self.page_order.retain(|k| k != &key);
+        }
+        while self.total_bytes + size > MAX_PAGE_CACHE_BYTES {
+            let Some(evicted_key) = self.page_order.pop_front() else {
+                break;
+            };
+            if let Some((evicted_bytes, _)) = self.pages.remove(&evicted_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes.len());
+            }
+        }
+        self.total_bytes += size;
+        self.page_order.push_back(key.clone());
+        self.pages.insert(key, (bytes, mime));
+    }
+
+    pub fn invalidate_item(&mut self, item_id: &str) {
+        self.page_order.retain(|(id, _)| id != item_id);
+        let to_remove: Vec<(String, usize)> = self
+            .pages
+            .keys()
+            .filter(|(id, _)| id == item_id)
+            .cloned()
+            .collect();
+        for key in to_remove {
+            if let Some((old, _)) = self.pages.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct ComicCache {
@@ -481,6 +634,7 @@ pub fn load_audio_manifest(
     }
 
     let mut audio_files: Vec<PathBuf> = Vec::new();
+    let mut image_files: Vec<PathBuf> = Vec::new();
     let mut sub_index: HashMap<String, PathBuf> = HashMap::new();
 
     if abs_path.is_file() {
@@ -491,7 +645,7 @@ pub fn load_audio_manifest(
             }
         }
     } else {
-        for entry in WalkDir::new(abs_path).max_depth(3).into_iter().filter_map(|e| e.ok()) {
+        for entry in WalkDir::new(abs_path).max_depth(4).into_iter().filter_map(|e| e.ok()) {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -501,11 +655,16 @@ pub fn load_audio_manifest(
             }
             if ext_in(p, AUDIO_EXTS) {
                 audio_files.push(p.to_path_buf());
+            } else if ext_in(p, IMAGE_EXTS) {
+                image_files.push(p.to_path_buf());
             } else if ext_in(p, &["lrc", "vtt", "srt"]) {
                 if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    sub_index
-                        .entry(stem.to_lowercase())
-                        .or_insert_with(|| p.to_path_buf());
+                    let key = stem.to_lowercase();
+                    sub_index.entry(key).or_insert_with(|| p.to_path_buf());
+                    let norm = normalize_sub_stem(stem);
+                    if !norm.is_empty() {
+                        sub_index.entry(format!("norm:{norm}")).or_insert_with(|| p.to_path_buf());
+                    }
                 }
             }
         }
@@ -523,6 +682,36 @@ pub fn load_audio_manifest(
         nat_cmp(&ra, &rb)
     });
 
+    image_files.sort_by(|a, b| {
+        let ra = a
+            .strip_prefix(abs_path)
+            .map(normalize_rel_path)
+            .unwrap_or_else(|_| a.to_string_lossy().into_owned());
+        let rb = b
+            .strip_prefix(abs_path)
+            .map(normalize_rel_path)
+            .unwrap_or_else(|_| b.to_string_lossy().into_owned());
+        nat_cmp(&ra, &rb)
+    });
+
+    // Build unique track-number index for fallback matching (only when unambiguous)
+    let mut num_counts: HashMap<u32, usize> = HashMap::new();
+    let mut num_paths: HashMap<u32, PathBuf> = HashMap::new();
+    for (k, p) in &sub_index {
+        if k.starts_with("norm:") {
+            continue;
+        }
+        if let Some(num) = extract_track_number(k) {
+            *num_counts.entry(num).or_insert(0) += 1;
+            num_paths.entry(num).or_insert_with(|| p.clone());
+        }
+    }
+    let unique_sub_by_num: HashMap<u32, PathBuf> = num_counts
+        .into_iter()
+        .filter(|(_, c)| *c == 1)
+        .filter_map(|(n, _)| num_paths.remove(&n).map(|p| (n, p)))
+        .collect();
+
     let tracks: Vec<AudioTrack> = audio_files
         .into_iter()
         .enumerate()
@@ -536,21 +725,35 @@ pub fn load_audio_manifest(
                 .strip_prefix(abs_path)
                 .map(normalize_rel_path)
                 .unwrap_or_else(|_| p.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            let sub_path = find_matching_subtitle(&p, &sub_index);
+            let sub_path = find_matching_subtitle(&p, &sub_index, &unique_sub_by_num);
             let subtitles = sub_path
                 .as_deref()
                 .and_then(|sp| read_text_file_auto_encoding(sp).ok().map(|txt| parse_subtitles(sp, &txt)))
                 .unwrap_or_default();
+
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let is_video = ASMR_VIDEO_EXTS.contains(&ext.as_str());
 
             AudioTrack {
                 index,
                 name,
                 rel_path,
                 abs_path: p.to_string_lossy().into_owned(),
+                ext,
+                is_video,
                 subtitle_path: sub_path.map(|s| s.to_string_lossy().into_owned()),
                 subtitles,
             }
         })
+        .collect();
+
+    let images: Vec<String> = image_files
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
     Ok(AudioManifest {
@@ -558,58 +761,156 @@ pub fn load_audio_manifest(
         title: title.to_string(),
         cover_abs,
         tracks,
+        images,
     })
 }
 
+fn normalize_sub_stem(stem: &str) -> String {
+    let mut s = stem.trim().to_lowercase();
+    loop {
+        let next = SUB_LANG_SUFFIX_RE.replace(&s, "").trim().to_string();
+        if next == s {
+            break;
+        }
+        s = next;
+    }
+    s.chars()
+        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-' && *c != '.')
+        .collect()
+}
+
+fn extract_track_number(stem: &str) -> Option<u32> {
+    TRACK_NUM_RE
+        .captures(stem)
+        .and_then(|cap| cap.get(1))
+        .and_then(|m| m.as_str().parse::<u32>().ok())
+        .filter(|n| *n > 0 && *n <= 999)
+}
+
 fn collect_subtitles_shallow(dir: &Path, sub_index: &mut HashMap<String, PathBuf>) {
+    let mut dirs = vec![dir.to_path_buf()];
     if let Ok(rd) = fs::read_dir(dir) {
         for entry in rd.filter_map(|e| e.ok()) {
             let p = entry.path();
-            if p.is_file() && ext_in(&p, &["lrc", "vtt", "srt"]) {
-                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    sub_index
-                        .entry(stem.to_lowercase())
-                        .or_insert_with(|| p.to_path_buf());
+            if p.is_dir() {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+                if matches!(name.as_str(), "sub" | "subs" | "subtitle" | "subtitles" | "lrc" | "字幕" | "台本") {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+    for d in dirs {
+        if let Ok(rd) = fs::read_dir(d) {
+            for entry in rd.filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if p.is_file() && ext_in(&p, &["lrc", "vtt", "srt"]) {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        let key = stem.to_lowercase();
+                        sub_index.entry(key).or_insert_with(|| p.to_path_buf());
+                        let norm = normalize_sub_stem(stem);
+                        if !norm.is_empty() {
+                            sub_index.entry(format!("norm:{norm}")).or_insert_with(|| p.to_path_buf());
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-fn find_matching_subtitle(audio_path: &Path, sub_index: &HashMap<String, PathBuf>) -> Option<PathBuf> {
+fn find_matching_subtitle(
+    audio_path: &Path,
+    sub_index: &HashMap<String, PathBuf>,
+    unique_sub_by_num: &HashMap<u32, PathBuf>,
+) -> Option<PathBuf> {
     for ext in ["lrc", "vtt", "srt"] {
         let candidate = audio_path.with_extension(ext);
         if candidate.exists() {
             return Some(candidate);
         }
     }
-    let stem = audio_path.file_stem()?.to_str()?.to_lowercase();
-    sub_index.get(&stem).cloned()
+    let stem = audio_path.file_stem()?.to_str()?;
+    let lower = stem.to_lowercase();
+    if let Some(p) = sub_index.get(&lower) {
+        return Some(p.clone());
+    }
+    let norm = normalize_sub_stem(stem);
+    if !norm.is_empty() {
+        if let Some(p) = sub_index.get(&format!("norm:{norm}")) {
+            return Some(p.clone());
+        }
+    }
+    if let Some(num) = extract_track_number(&lower) {
+        if let Some(p) = unique_sub_by_num.get(&num) {
+            return Some(p.clone());
+        }
+    }
+    None
 }
 
-/// 读取字幕文本，支持 UTF-8（含 BOM）与 Windows 常见的 UTF-16 LE/BE BOM。
-pub fn read_text_file_auto_encoding(path: &Path) -> Result<String, String> {
-    let raw = fs::read(path).map_err(|e| format!("读取字幕文件失败: {e}"))?;
+/// 解码字幕字节流：BOM -> 严格 UTF-8 -> 自动区分 Shift-JIS / GB18030（兼容 GBK）。
+pub fn decode_subtitle_bytes(raw: &[u8]) -> String {
     if raw.starts_with(&[0xFF, 0xFE]) {
         let u16s: Vec<u16> = raw[2..]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        return Ok(String::from_utf16_lossy(&u16s));
+        return String::from_utf16_lossy(&u16s);
     }
     if raw.starts_with(&[0xFE, 0xFF]) {
         let u16s: Vec<u16> = raw[2..]
             .chunks_exact(2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
-        return Ok(String::from_utf16_lossy(&u16s));
+        return String::from_utf16_lossy(&u16s);
     }
     let slice = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
         &raw[3..]
     } else {
-        &raw[..]
+        raw
     };
-    Ok(String::from_utf8_lossy(slice).into_owned())
+    if let Ok(s) = std::str::from_utf8(slice) {
+        return s.to_string();
+    }
+
+    let (gb_text, _, gb_err) = encoding_rs::GB18030.decode(slice);
+    let (sjis_text, _, sjis_err) = encoding_rs::SHIFT_JIS.decode(slice);
+
+    if gb_err && !sjis_err {
+        return sjis_text.into_owned();
+    }
+    if sjis_err && !gb_err {
+        return gb_text.into_owned();
+    }
+
+    // Both decoded without hard errors: check Japanese kana density vs CJK chars
+    let score_text = |s: &str| -> (usize, usize) {
+        let mut kana = 0usize;
+        let mut cjk = 0usize;
+        for ch in s.chars() {
+            let u = ch as u32;
+            if (0x3040..=0x30FF).contains(&u) {
+                kana += 1;
+            } else if (0x4E00..=0x9FFF).contains(&u) {
+                cjk += 1;
+            }
+        }
+        (kana, cjk)
+    };
+    let (sjis_kana, _) = score_text(&sjis_text);
+    let (gb_kana, _) = score_text(&gb_text);
+    if sjis_kana >= 4 && sjis_kana > gb_kana.saturating_mul(2) {
+        sjis_text.into_owned()
+    } else {
+        gb_text.into_owned()
+    }
+}
+
+/// 读取字幕文本，支持 UTF-8（含 BOM）、UTF-16 LE/BE、GBK/GB18030 与 Shift-JIS。
+pub fn read_text_file_auto_encoding(path: &Path) -> Result<String, String> {
+    let raw = fs::read(path).map_err(|e| format!("读取字幕文件失败: {e}"))?;
+    Ok(decode_subtitle_bytes(&raw))
 }
 
 pub fn parse_subtitles(path: &Path, content: &str) -> Vec<SubtitleCue> {
@@ -1075,6 +1376,28 @@ mod tests {
     }
 
     #[test]
+    fn test_audio_manifest_sub_folder_fuzzy_and_encoding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub_dir = tmp.path().join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(tmp.path().join("Track01_intro.mp3"), b"mp3").unwrap();
+        fs::write(tmp.path().join("Track02_whisper.mp3"), b"mp3").unwrap();
+        // GBK encoded subtitle matched by suffix
+        let (gbk_bytes, _, _) = encoding_rs::GB18030.encode("[00:02.00]中文台本测试\n");
+        fs::write(sub_dir.join("Track01_intro.chs.lrc"), &*gbk_bytes).unwrap();
+        // Shift-JIS encoded subtitle matched by unique track number
+        let (sjis_bytes, _, _) = encoding_rs::SHIFT_JIS.encode("[00:03.00]こんにちは、テストです\n");
+        fs::write(sub_dir.join("02_台本.lrc"), &*sjis_bytes).unwrap();
+
+        let manifest = load_audio_manifest("a-2", "ASMR Sub", None, tmp.path()).unwrap();
+        assert_eq!(manifest.tracks.len(), 2);
+        assert_eq!(manifest.tracks[0].subtitles.len(), 1);
+        assert_eq!(manifest.tracks[0].subtitles[0].text, "中文台本测试");
+        assert_eq!(manifest.tracks[1].subtitles.len(), 1);
+        assert_eq!(manifest.tracks[1].subtitles[0].text, "こんにちは、テストです");
+    }
+
+    #[test]
     fn test_extract_episode_label() {
         assert_eq!(
             extract_episode_label("Ming Dynasty in 1566.2007.S01E01.2160p.mkv", 0),
@@ -1107,5 +1430,39 @@ mod tests {
         cache.remove("c5");
         assert!(!cache.entries.contains_key("c5"));
         assert!(!cache.order.contains(&"c5".to_string()));
+    }
+
+    #[test]
+    fn test_comic_page_pool_caches_zip_and_invalidates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cbz = tmp.path().join("pool.cbz");
+        {
+            let file = File::create(&cbz).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opt = zip::write::SimpleFileOptions::default();
+            zip.start_file("01.jpg", opt).unwrap();
+            zip.write_all(b"img-one").unwrap();
+            zip.start_file("02.jpg", opt).unwrap();
+            zip.write_all(b"img-two").unwrap();
+            zip.finish().unwrap();
+        }
+        let mut cache = ComicCache::default();
+        load_comic_manifest("pool-1", "Pool", &cbz, &mut cache).unwrap();
+        let src = cache.entries.get("pool-1").unwrap().clone();
+
+        let mut pool = ComicPagePool::default();
+        let (b1, m1) = pool.read_page("pool-1", &src, 0).unwrap();
+        assert_eq!(b1, b"img-one");
+        assert_eq!(m1, "image/jpeg");
+        assert_eq!(pool.pages.len(), 1);
+        assert_eq!(pool.archives.len(), 1);
+
+        // Second read hits byte cache directly
+        let (b1_cached, _) = pool.read_page("pool-1", &src, 0).unwrap();
+        assert_eq!(b1_cached, b"img-one");
+
+        pool.invalidate_item("pool-1");
+        assert!(pool.pages.is_empty());
+        assert_eq!(pool.total_bytes, 0);
     }
 }

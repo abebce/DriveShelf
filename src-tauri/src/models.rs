@@ -308,6 +308,10 @@ pub struct AudioTrack {
     pub name: String,
     pub rel_path: String,
     pub abs_path: String,
+    #[serde(default)]
+    pub ext: String,
+    #[serde(default)]
+    pub is_video: bool,
     pub subtitle_path: Option<String>,
     pub subtitles: Vec<SubtitleCue>,
 }
@@ -318,6 +322,8 @@ pub struct AudioManifest {
     pub title: String,
     pub cover_abs: Option<String>,
     pub tracks: Vec<AudioTrack>,
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -450,6 +456,50 @@ pub struct RatingBucket {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CircleQualityStat {
+    pub media_type: String,
+    pub name: String,
+    pub item_count: i64,
+    pub rated_count: i64,
+    pub avg_rating: Option<f64>,
+    pub play_time_sec: i64,
+    pub cleared_count: i64,
+    pub cover_abs: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShowcaseItem {
+    pub id: String,
+    pub media_type: String,
+    pub title: String,
+    pub rating: Option<f64>,
+    pub play_time_sec: i64,
+    pub is_cleared: bool,
+    pub cover_abs: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaDetailStats {
+    pub media_type: String,
+    pub cards: i64,
+    pub child_volumes: i64,
+    pub collection_count: i64,
+    pub total_size: i64,
+    pub play_time_sec: i64,
+    pub cleared_count: i64,
+    pub rated_count: i64,
+    pub avg_rating: Option<f64>,
+    pub tagged_count: i64,
+    pub circle_count: i64,
+    pub missing_count: i64,
+    pub rating_buckets: Vec<RatingBucket>,
+    pub top_circles: Vec<NamedCount>,
+    pub quality_circles: Vec<CircleQualityStat>,
+    pub top_items: Vec<ShowcaseItem>,
+    pub top_tags: Vec<NamedCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibraryStats {
     pub total_cards: i64,
     pub total_size: i64,
@@ -459,6 +509,8 @@ pub struct LibraryStats {
     pub total_tagged: i64,
     pub total_missing: i64,
     pub by_media: Vec<MediaTypeStats>,
+    pub game_stats: MediaDetailStats,
+    pub comic_stats: MediaDetailStats,
     pub rating_buckets: Vec<RatingBucket>,
     pub top_circles: Vec<NamedCount>,
     pub top_tags: Vec<NamedCount>,

@@ -76,16 +76,16 @@ const isGameCleared = computed(
   <article
     role="button"
     tabindex="0"
-    class="group relative rounded-xl overflow-hidden border bg-ds-surface flex flex-col cursor-pointer transition-all duration-150 hover:-translate-y-0.5 hover:shadow-lg hover:shadow-black/20"
+    class="group relative rounded-xl overflow-hidden bg-ds-surface flex flex-col cursor-pointer transition-[transform,box-shadow] duration-150 hover:-translate-y-0.5 hover:shadow-lg hover:shadow-black/15 dark:hover:shadow-black/40"
     :class="[
       extraClass,
       batchSelected
-        ? 'border-ds-accent ring-2 ring-[var(--accent-ring)]'
+        ? 'ring-2 ring-ds-accent'
         : isRunning
-          ? 'border-emerald-500/75 ring-2 ring-emerald-500/40'
+          ? 'ring-2 ring-emerald-500/65'
           : isSelected
-            ? 'border-ds-accent/80 ring-1 ring-[var(--accent-ring)]'
-            : 'border-ds-hairline hover:border-ds-subtle',
+            ? 'ring-2 ring-[var(--accent-ring)]'
+            : 'shadow-sm shadow-black/5 dark:shadow-black/20 hover:ring-1 hover:ring-ds-subtle',
     ]"
     @click="emit('cardClick', item)"
     @dblclick="emit('cardDblClick', item)"
@@ -94,11 +94,6 @@ const isGameCleared = computed(
     <div
       class="w-full relative overflow-hidden bg-ds-inset"
       :class="coverAspectClass(item.media_type)"
-      :title="
-        item.media_type === 'comic' && !batchMode
-          ? '点击封面直接阅读 · 点击下方文字查看详情'
-          : undefined
-      "
       @click="
         item.media_type === 'comic'
           ? ($event.stopPropagation(), emit('comicCoverClick', item))
@@ -130,12 +125,9 @@ const isGameCleared = computed(
       </template>
       <div
         v-else
-        class="w-full h-full flex flex-col items-center justify-center gap-2 text-ds-muted/50 bg-gradient-to-b from-ds-surface to-ds-inset"
+        class="w-full h-full flex items-center justify-center text-ds-muted/40 bg-ds-inset"
       >
-        <component :is="placeholderIcon" class="w-8 h-8 opacity-40" />
-        <span class="text-[10px] opacity-0 group-hover:opacity-80 transition">
-          点开添加封面
-        </span>
+        <component :is="placeholderIcon" class="w-8 h-8 opacity-40" aria-hidden="true" />
       </div>
 
       <!-- Batch Selection Checkbox -->
@@ -186,14 +178,13 @@ const isGameCleared = computed(
         阅读中
       </span>
 
-      <!-- Comic Cover Click-to-Read Hover Hint -->
+      <!-- Subtle Comic Cover Hover Affordance -->
       <div
         v-if="item.media_type === 'comic' && !batchMode"
-        class="absolute inset-0 z-[2] flex items-center justify-center bg-black/0 group-hover:bg-black/25 opacity-0 group-hover:opacity-100 transition pointer-events-none"
+        class="absolute inset-0 z-[2] flex items-center justify-center bg-black/0 group-hover:bg-black/25 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none"
       >
-        <span class="px-2.5 py-1 rounded-full bg-black/75 text-white text-[11px] font-medium backdrop-blur-sm inline-flex items-center gap-1 shadow-md">
-          <BookOpen class="w-3 h-3 text-sky-300" />
-          点击阅读
+        <span class="w-10 h-10 rounded-full bg-black/65 text-white backdrop-blur-sm flex items-center justify-center shadow-lg">
+          <BookOpen class="w-4 h-4" aria-hidden="true" />
         </span>
       </div>
 

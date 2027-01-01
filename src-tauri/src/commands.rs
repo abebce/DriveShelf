@@ -1,6 +1,6 @@
 use crate::cover_crop;
 use crate::db;
-use crate::media::{self, ComicCache};
+use crate::media::{self, ComicCache, ComicPagePool};
 use crate::models::{
     AppConfig, AudioManifest, BackupInfo, CleanupApplyEntry, CleanupProposal, ComicManifest,
     ComicVolumeGroupApplyEntry, ComicVolumeGroupProposal, CoverCropMeta, CoverSourceInfo,
@@ -396,7 +396,19 @@ pub struct AppState {
     pub paths: AppPaths,
     pub conn: Mutex<Connection>,
     pub comic_cache: Mutex<ComicCache>,
+    pub comic_page_pool: Mutex<ComicPagePool>,
     pub novel_cache: Mutex<NovelCache>,
+}
+
+impl AppState {
+    pub fn invalidate_comic(&self, item_id: &str) {
+        if let Ok(mut cache) = self.comic_cache.lock() {
+            cache.remove(item_id);
+        }
+        if let Ok(mut pool) = self.comic_page_pool.lock() {
+            pool.invalidate_item(item_id);
+        }
+    }
 }
 
 fn load_config_inner(paths: &AppPaths) -> AppConfig {
@@ -1269,9 +1281,7 @@ pub fn merge_comic_collection(
         &item_ids,
         title.as_deref().unwrap_or(""),
     )?;
-    if let Ok(mut cache) = state.comic_cache.lock() {
-        cache.remove(&col.id);
-    }
+    state.invalidate_comic(&col.id);
     Ok(col)
 }
 
@@ -1282,9 +1292,7 @@ pub fn split_comic_collection(
 ) -> Result<usize, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let restored = db::split_comic_collection(&conn, &collection_id)?;
-    if let Ok(mut cache) = state.comic_cache.lock() {
-        cache.remove(&collection_id);
-    }
+    state.invalidate_comic(&collection_id);
     Ok(restored)
 }
 
@@ -1415,9 +1423,7 @@ pub fn reorder_comic_folder_volumes(
     });
 
     db::set_item_volume_order(&conn, &item_id, &volume_names)?;
-    if let Ok(mut cache) = state.comic_cache.lock() {
-        cache.remove(&item_id);
-    }
+    state.invalidate_comic(&item_id);
 
     let next_first = volume_names.first().cloned();
     if next_first != prev_first {
@@ -1439,9 +1445,7 @@ pub fn reorder_collection_volumes(
         .map(|v| v.id);
 
     db::reorder_collection_volumes(&conn, &collection_id, &child_ids)?;
-    if let Ok(mut cache) = state.comic_cache.lock() {
-        cache.remove(&collection_id);
-    }
+    state.invalidate_comic(&collection_id);
 
     let next_first = db::get_collection_volumes(&conn, &state.paths, &collection_id)?
         .into_iter()
@@ -1462,9 +1466,7 @@ pub fn append_comic_volumes_to_collection(
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let updated =
         db::append_comic_volumes_to_collection(&conn, &state.paths, &collection_id, &item_ids)?;
-    if let Ok(mut cache) = state.comic_cache.lock() {
-        cache.remove(&collection_id);
-    }
+    state.invalidate_comic(&collection_id);
     Ok(updated)
 }
 
@@ -1481,9 +1483,7 @@ pub fn remove_volume_from_collection(
         .map(|v| v.id);
     let result =
         db::remove_volume_from_collection(&conn, &state.paths, &collection_id, &child_id)?;
-    if let Ok(mut cache) = state.comic_cache.lock() {
-        cache.remove(&collection_id);
-    }
+    state.invalidate_comic(&collection_id);
     if result.is_some() && prev_first.as_deref() == Some(child_id.as_str()) {
         let _ = refresh_comic_cover_from_first_volume(&conn, &state.paths, &collection_id, false);
         return db::get_item(&conn, &state.paths, &collection_id).map(Some);
@@ -2241,7 +2241,7 @@ pub fn cleanup_missing_items(
 #[tauri::command]
 pub fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStats, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    db::get_library_stats(&conn)
+    db::get_library_stats(&conn, &state.paths)
 }
 
 #[cfg(test)]

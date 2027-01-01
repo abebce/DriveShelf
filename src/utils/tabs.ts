@@ -177,3 +177,62 @@ export function applySplitSnap(
       : firstOther(draggedTabId)
   return { leftTabId: left ?? draggedTabId, rightTabId: left && left !== draggedTabId ? draggedTabId : null }
 }
+
+export type MultiPaneDropZone = 'left' | 'center' | 'right' | 'float'
+
+/**
+ * 仿 Google Chrome 标签拖出逻辑：
+ * - 停留在标签栏内（clientY <= headerBottomY + 12）：标签栏内排序
+ * - 一旦拖出标签栏下方：默认立即变为悬浮小窗（不需要拖到屏幕最底部！）
+ * - 仅当贴近屏幕最左 / 最右边缘时触发多栏并排贴边分屏
+ */
+export function resolveMultiPaneDropZone(
+  clientX: number,
+  clientY: number,
+  headerBottomY: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  dockedTabCount: number,
+): MultiPaneDropZone | null {
+  if (viewportWidth <= 0 || viewportHeight <= 0) return null
+  if (clientY <= headerBottomY + 12) return null
+  if (dockedTabCount >= 2) {
+    const edgeSnapPx = Math.min(88, viewportWidth * 0.08)
+    if (clientX <= edgeSnapPx) return 'left'
+    if (clientX >= viewportWidth - edgeSnapPx) return 'right'
+  }
+  return 'float'
+}
+
+/**
+ * 将标签插入/移动到多栏并排列表（支持 1 / 2 / 3 / 4 本不同漫画同时并排阅读）。
+ */
+export function insertPaneTab(
+  currentPaneIds: readonly string[],
+  draggedTabId: string,
+  zone: Exclude<MultiPaneDropZone, 'float'>,
+  maxPanes = 4,
+): string[] {
+  const without = currentPaneIds.filter((id) => id !== draggedTabId)
+  if (zone === 'left') {
+    const next = [draggedTabId, ...without]
+    return next.slice(0, maxPanes)
+  }
+  if (zone === 'right') {
+    const trimmed = without.length >= maxPanes ? without.slice(without.length - (maxPanes - 1)) : without
+    return [...trimmed, draggedTabId]
+  }
+  // center: insert into the middle slot (e.g. 2 panes -> 3 panes!)
+  const mid = Math.ceil(without.length / 2)
+  const next = [...without.slice(0, mid), draggedTabId, ...without.slice(mid)]
+  return next.slice(0, maxPanes)
+}
+
+/**
+ * 生成等分比例数组（总和 100）。
+ */
+export function equalPaneRatios(count: number): number[] {
+  if (count <= 0) return []
+  const each = 100 / count
+  return Array.from({ length: count }, () => each)
+}

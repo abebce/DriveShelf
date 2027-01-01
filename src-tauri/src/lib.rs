@@ -8,7 +8,7 @@ pub mod portable;
 pub mod scanner;
 
 use commands::AppState;
-use media::ComicCache;
+use media::{ComicCache, ComicPagePool};
 use novel::NovelCache;
 use std::sync::Mutex;
 use tauri::http::{header, Response, StatusCode};
@@ -94,12 +94,19 @@ fn serve_comic_page(state: &AppState, path: &str, origin: Option<&str>) -> Respo
         return text_resp(StatusCode::NOT_FOUND, "comic not loaded");
     };
 
-    match media::read_comic_page(&src, page_idx) {
+    let page_result = {
+        match state.comic_page_pool.lock() {
+            Ok(mut pool) => pool.read_page(item_id, &src, page_idx),
+            Err(_) => media::read_comic_page(&src, page_idx),
+        }
+    };
+
+    match page_result {
         Ok((bytes, mime)) => {
             let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, mime)
-                .header(header::CACHE_CONTROL, "private, max-age=3600");
+                .header(header::CACHE_CONTROL, "private, max-age=86400, immutable");
             if let Some(allowed) = allowed_origin(origin) {
                 builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed);
             }
@@ -227,6 +234,7 @@ pub fn run() {
                 paths,
                 conn: Mutex::new(conn),
                 comic_cache: Mutex::new(ComicCache::default()),
+                comic_page_pool: Mutex::new(ComicPagePool::default()),
                 novel_cache: Mutex::new(NovelCache::default()),
             });
             commands::reattach_running_games(app.handle().clone());
@@ -279,13 +287,19 @@ pub fn run() {
                 }
             }
         })
-        .register_uri_scheme_protocol("comic", |ctx, request| {
-            let state = ctx.app_handle().state::<AppState>();
+        .register_asynchronous_uri_scheme_protocol("comic", |ctx, request, responder| {
+            let app_handle = ctx.app_handle().clone();
+            let path = request.uri().path().to_string();
             let origin = request
                 .headers()
                 .get(header::ORIGIN)
-                .and_then(|v| v.to_str().ok());
-            serve_comic_page(&state, request.uri().path(), origin)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            tauri::async_runtime::spawn_blocking(move || {
+                let state = app_handle.state::<AppState>();
+                let resp = serve_comic_page(&state, &path, origin.as_deref());
+                responder.respond(resp);
+            });
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_env_info,

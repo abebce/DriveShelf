@@ -2753,8 +2753,247 @@ pub fn cleanup_missing_items(
     Ok(deleted)
 }
 
-/// 统计全库概览（分类数量、体积、游玩时长、通关数、星级分布、Top 社团/作者与标签）。
-pub fn get_library_stats(conn: &Connection) -> Result<LibraryStats, String> {
+fn resolve_cover_abs(paths: &AppPaths, cover_rel: Option<String>) -> Option<String> {
+    let rel = cover_rel.filter(|s| !s.trim().is_empty())?;
+    let abs = paths.covers_dir.join(rel);
+    if abs.exists() {
+        Some(abs.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+fn query_media_detail_stats(
+    conn: &Connection,
+    paths: &AppPaths,
+    media_type: &str,
+    summary: Option<&MediaTypeStats>,
+) -> Result<crate::models::MediaDetailStats, String> {
+    let base = summary.cloned().unwrap_or(MediaTypeStats {
+        media_type: media_type.to_string(),
+        cards: 0,
+        child_volumes: 0,
+        total_size: 0,
+        play_time_sec: 0,
+        rated_count: 0,
+        tagged_count: 0,
+        cleared_count: 0,
+        missing_count: 0,
+    });
+
+    let (collection_count, avg_rating): (i64, Option<f64>) = conn
+        .query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN is_collection = 1 THEN 1 ELSE 0 END), 0),
+                AVG(CASE WHEN rating IS NOT NULL AND rating > 0 THEN rating ELSE NULL END)
+             FROM items
+             WHERE media_type = ?1 AND missing = 0 AND parent_id IS NULL",
+            params![media_type],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| format!("查询 {media_type} 详情统计失败: {e}"))?;
+
+    let circle_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT t.id)
+             FROM tags t
+             JOIN item_tags it ON it.tag_id = t.id
+             JOIN items i ON i.id = it.item_id
+             WHERE t.media_type = ?1 AND t.namespace = 'circle'
+               AND i.media_type = ?1 AND i.missing = 0 AND i.parent_id IS NULL",
+            params![media_type],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("查询 {media_type} 社团统计失败: {e}"))?;
+
+    let mut star_counts = [0i64; 5];
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT CAST(ROUND(rating) AS INTEGER) AS s, COUNT(*)
+                 FROM items
+                 WHERE media_type = ?1 AND missing = 0 AND parent_id IS NULL AND rating IS NOT NULL AND rating > 0
+                 GROUP BY s",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![media_type], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows.filter_map(|r| r.ok()) {
+            if (1..=5).contains(&row.0) {
+                star_counts[(row.0 - 1) as usize] += row.1;
+            }
+        }
+    }
+    let rating_buckets: Vec<RatingBucket> = (1..=5)
+        .rev()
+        .map(|s| RatingBucket {
+            stars: s,
+            count: star_counts[(s - 1) as usize],
+        })
+        .collect();
+
+    let top_circles: Vec<NamedCount> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.media_type, t.name, COUNT(DISTINCT i.id) AS cnt
+                 FROM tags t
+                 JOIN item_tags it ON it.tag_id = t.id
+                 JOIN items i ON i.id = it.item_id
+                 WHERE t.media_type = ?1 AND t.namespace = 'circle'
+                   AND i.media_type = ?1 AND i.missing = 0 AND i.parent_id IS NULL
+                 GROUP BY t.id
+                 ORDER BY cnt DESC, t.name COLLATE NOCASE ASC
+                 LIMIT 8",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![media_type], |r| {
+                Ok(NamedCount {
+                    media_type: r.get(0)?,
+                    name: r.get(1)?,
+                    count: r.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+
+    let top_tags: Vec<NamedCount> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.media_type, t.name, COUNT(DISTINCT i.id) AS cnt
+                 FROM tags t
+                 JOIN item_tags it ON it.tag_id = t.id
+                 JOIN items i ON i.id = it.item_id
+                 WHERE t.media_type = ?1 AND t.namespace = 'tag'
+                   AND i.media_type = ?1 AND i.missing = 0 AND i.parent_id IS NULL
+                 GROUP BY t.id
+                 ORDER BY cnt DESC, t.name COLLATE NOCASE ASC
+                 LIMIT 12",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![media_type], |r| {
+                Ok(NamedCount {
+                    media_type: r.get(0)?,
+                    name: r.get(1)?,
+                    count: r.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+
+    let quality_circles: Vec<crate::models::CircleQualityStat> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT
+                    t.media_type,
+                    t.name,
+                    COUNT(DISTINCT i.id) AS item_count,
+                    SUM(CASE WHEN i.rating IS NOT NULL AND i.rating > 0 THEN 1 ELSE 0 END) AS rated_count,
+                    AVG(CASE WHEN i.rating IS NOT NULL AND i.rating > 0 THEN i.rating ELSE NULL END) AS avg_rating,
+                    COALESCE(SUM(i.play_time_sec), 0) AS total_play_time,
+                    SUM(CASE WHEN i.is_cleared = 1 THEN 1 ELSE 0 END) AS cleared_count,
+                    (
+                        SELECT i2.cover_rel
+                        FROM item_tags it2
+                        JOIN items i2 ON i2.id = it2.item_id
+                        WHERE it2.tag_id = t.id
+                          AND i2.media_type = t.media_type
+                          AND i2.missing = 0
+                          AND i2.parent_id IS NULL
+                          AND i2.cover_rel IS NOT NULL
+                          AND i2.cover_rel != ''
+                        ORDER BY COALESCE(i2.rating, 0) DESC, i2.play_time_sec DESC, i2.updated_at DESC
+                        LIMIT 1
+                    ) AS best_cover
+                 FROM tags t
+                 JOIN item_tags it ON it.tag_id = t.id
+                 JOIN items i ON i.id = it.item_id
+                 WHERE t.media_type = ?1 AND t.namespace = 'circle'
+                   AND i.media_type = ?1 AND i.missing = 0 AND i.parent_id IS NULL
+                 GROUP BY t.id
+                 ORDER BY
+                    (CASE WHEN avg_rating IS NOT NULL THEN 0 ELSE 1 END) ASC,
+                    COALESCE(avg_rating, 0) DESC,
+                    total_play_time DESC,
+                    cleared_count DESC,
+                    rated_count DESC,
+                    t.name COLLATE NOCASE ASC
+                 LIMIT 24",
+            )
+            .map_err(|e| format!("查询 {media_type} 社团质量排行失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![media_type], |r| {
+                let cover_rel: Option<String> = r.get(7)?;
+                Ok(crate::models::CircleQualityStat {
+                    media_type: r.get(0)?,
+                    name: r.get(1)?,
+                    item_count: r.get(2)?,
+                    rated_count: r.get(3)?,
+                    avg_rating: r.get(4)?,
+                    play_time_sec: r.get(5)?,
+                    cleared_count: r.get(6)?,
+                    cover_abs: resolve_cover_abs(paths, cover_rel),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+
+    let top_items: Vec<crate::models::ShowcaseItem> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, media_type, title, rating, play_time_sec, is_cleared, cover_rel
+                 FROM items
+                 WHERE media_type = ?1 AND missing = 0 AND parent_id IS NULL
+                   AND ((rating IS NOT NULL AND rating > 0) OR play_time_sec > 0 OR is_cleared = 1)
+                 ORDER BY COALESCE(rating, 0) DESC, play_time_sec DESC, is_cleared DESC, updated_at DESC
+                 LIMIT 4",
+            )
+            .map_err(|e| format!("查询 {media_type} 精选作品失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![media_type], |r| {
+                let cover_rel: Option<String> = r.get(6)?;
+                Ok(crate::models::ShowcaseItem {
+                    id: r.get(0)?,
+                    media_type: r.get(1)?,
+                    title: r.get(2)?,
+                    rating: r.get(3)?,
+                    play_time_sec: r.get(4)?,
+                    is_cleared: r.get::<_, i64>(5)? != 0,
+                    cover_abs: resolve_cover_abs(paths, cover_rel),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+
+    Ok(crate::models::MediaDetailStats {
+        media_type: media_type.to_string(),
+        cards: base.cards,
+        child_volumes: base.child_volumes,
+        collection_count,
+        total_size: base.total_size,
+        play_time_sec: base.play_time_sec,
+        cleared_count: base.cleared_count,
+        rated_count: base.rated_count,
+        avg_rating,
+        tagged_count: base.tagged_count,
+        circle_count,
+        missing_count: base.missing_count,
+        rating_buckets,
+        top_circles,
+        quality_circles,
+        top_items,
+        top_tags,
+    })
+}
+
+/// 统计全库概览（分类数量、体积、游玩时长、通关数、星级分布、按质量/时长排行的社团与精选封面）。
+pub fn get_library_stats(conn: &Connection, paths: &AppPaths) -> Result<LibraryStats, String> {
     let order = ["game", "comic", "novel", "video", "audio"];
     let mut by_media_map: std::collections::HashMap<String, MediaTypeStats> = order
         .iter()
@@ -2913,6 +3152,11 @@ pub fn get_library_stats(conn: &Connection) -> Result<LibraryStats, String> {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
     };
 
+    let game_summary = by_media.iter().find(|m| m.media_type == "game");
+    let comic_summary = by_media.iter().find(|m| m.media_type == "comic");
+    let game_stats = query_media_detail_stats(conn, paths, "game", game_summary)?;
+    let comic_stats = query_media_detail_stats(conn, paths, "comic", comic_summary)?;
+
     Ok(LibraryStats {
         total_cards,
         total_size,
@@ -2922,6 +3166,8 @@ pub fn get_library_stats(conn: &Connection) -> Result<LibraryStats, String> {
         total_tagged,
         total_missing,
         by_media,
+        game_stats,
+        comic_stats,
         rating_buckets,
         top_circles,
         top_tags,
@@ -3813,7 +4059,7 @@ mod tests {
         set_item_tags(&conn, "g_ok", &["circle:A社".to_string(), "RPG".to_string()]).unwrap();
         set_item_tags(&conn, "c_ok", &["circle:B作者".to_string(), "纯爱".to_string()]).unwrap();
 
-        let stats = get_library_stats(&conn).unwrap();
+        let stats = get_library_stats(&conn, &paths).unwrap();
         assert_eq!(stats.total_cards, 2);
         assert_eq!(stats.total_size, 1200);
         assert_eq!(stats.total_play_time_sec, 3600);
@@ -3823,6 +4069,17 @@ mod tests {
         assert_eq!(stats.total_missing, 1);
         assert_eq!(stats.top_circles.len(), 2);
         assert_eq!(stats.top_tags.len(), 2);
+        assert_eq!(stats.game_stats.cards, 1);
+        assert_eq!(stats.game_stats.cleared_count, 1);
+        assert_eq!(stats.game_stats.play_time_sec, 3600);
+        assert_eq!(stats.game_stats.top_circles.len(), 1);
+        assert_eq!(stats.game_stats.top_circles[0].name, "A社");
+        assert_eq!(stats.game_stats.top_tags[0].name, "RPG");
+        assert_eq!(stats.comic_stats.cards, 1);
+        assert_eq!(stats.comic_stats.cleared_count, 0);
+        assert_eq!(stats.comic_stats.top_circles.len(), 1);
+        assert_eq!(stats.comic_stats.top_circles[0].name, "B作者");
+        assert_eq!(stats.comic_stats.top_tags[0].name, "纯爱");
 
         let missing = list_missing_items(&conn).unwrap();
         assert_eq!(missing.len(), 1);

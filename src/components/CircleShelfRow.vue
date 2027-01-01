@@ -68,28 +68,27 @@ function onRowWheel(e: WheelEvent) {
 </script>
 
 <template>
-  <section class="flex flex-col gap-1.5">
-    <div class="flex items-center gap-2 min-w-0">
+  <section class="flex flex-col gap-2">
+    <div class="flex items-baseline gap-2.5 min-w-0 px-0.5">
       <button
         v-if="group.filterTag"
         type="button"
-        class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/18 text-xs font-semibold transition shrink-0 max-w-[320px]"
-        :title="`点击仅筛选「${group.label}」`"
+        class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[var(--accent-soft)] text-ds-accent hover:bg-blue-500/20 text-xs font-medium transition-colors shrink-0 max-w-[320px]"
+        :title="`筛选「${group.label}」`"
         @click="emit('filterTag', group.filterTag)"
       >
-        <span class="w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0" />
         <span class="truncate">{{ group.label }}</span>
       </button>
       <span
         v-else
-        class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border border-ds-hairline bg-ds-inset text-ds-muted text-xs font-medium shrink-0"
+        class="inline-flex items-center px-2.5 py-1 rounded-md bg-ds-inset text-ds-muted text-xs font-medium shrink-0"
       >
         {{ group.label }}
       </span>
-      <span class="text-[11px] font-mono text-ds-muted shrink-0">
-        {{ group.items.length }} {{ unitLabel }}
+      <span class="text-[11px] ds-num text-ds-muted shrink-0">
+        {{ group.items.length }}
       </span>
-      <span class="flex-1 h-px bg-ds-hairline/75 min-w-[16px]" />
+      <span class="flex-1 h-px bg-ds-hairline min-w-[16px] self-center" aria-hidden="true" />
     </div>
 
     <div class="relative group/row">
