@@ -2,10 +2,11 @@ use crate::cover_crop;
 use crate::db;
 use crate::media::{self, ComicCache};
 use crate::models::{
-    AppConfig, AudioManifest, CleanupApplyEntry, CleanupProposal, ComicManifest,
+    AppConfig, AudioManifest, BackupInfo, CleanupApplyEntry, CleanupProposal, ComicManifest,
     ComicVolumeGroupApplyEntry, ComicVolumeGroupProposal, CoverCropMeta, CoverSourceInfo,
     CropRect, DeleteComicResult, EnvironmentInfo, Item, ItemQuery, ItemUpdate, Library,
-    NovelChapterContent, NovelManifest, NovelSearchHit, ScanResult, SidecarMeta, Tag, VideoManifest,
+    LibraryStats, MissingItemSummary, NovelChapterContent, NovelManifest, NovelSearchHit,
+    ScanResult, SidecarMeta, Tag, VideoManifest,
 };
 use crate::novel::{self, NovelCache};
 use crate::portable::AppPaths;
@@ -104,13 +105,62 @@ mod process_watch {
         replaced.trim_end_matches('\\').to_ascii_lowercase()
     }
 
-    pub fn path_is_inside_dir(image_path: &str, dir_prefix: &str) -> bool {
+    pub fn path_is_inside_dir_normalized(img_norm: &str, dir_prefix: &str) -> bool {
         if dir_prefix.len() <= 2 {
             // 保护：绝不匹配盘符根目录（例如 "e:"）
             return false;
         }
+        img_norm.starts_with(dir_prefix) && img_norm.as_bytes().get(dir_prefix.len()) == Some(&b'\\')
+    }
+
+    pub fn path_is_inside_dir(image_path: &str, dir_prefix: &str) -> bool {
         let img = normalize_win_path(image_path);
-        img.starts_with(dir_prefix) && img.as_bytes().get(dir_prefix.len()) == Some(&b'\\')
+        path_is_inside_dir_normalized(&img, dir_prefix)
+    }
+
+    pub fn snapshot_running_process_paths() -> Vec<String> {
+        let mut paths = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap as isize == INVALID_HANDLE_VALUE {
+                return paths;
+            }
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            let mut buf = [0u16; 1024];
+
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let pid = entry.th32_process_id;
+                    if pid != 0 && pid != 4 {
+                        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                        if !proc_handle.is_null() {
+                            let mut size = buf.len() as u32;
+                            if QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut size) != 0 {
+                                let img = String::from_utf16_lossy(&buf[..size as usize]);
+                                paths.push(normalize_win_path(&img));
+                            }
+                            CloseHandle(proc_handle);
+                        }
+                    }
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        paths
+    }
+
+    pub fn dir_has_process_in_snapshot(game_dir: &Path, proc_paths: &[String]) -> bool {
+        let dir_norm = normalize_win_path(&game_dir.to_string_lossy());
+        if dir_norm.len() <= 2 {
+            return false;
+        }
+        proc_paths
+            .iter()
+            .any(|img| path_is_inside_dir_normalized(img, &dir_norm))
     }
 
     pub fn any_process_in_dir(game_dir: &Path) -> bool {
@@ -167,6 +217,142 @@ mod process_watch {
             assert!(!path_is_inside_dir(r"E:\Games\Other.exe", r"e:"));
         }
     }
+}
+
+fn spawn_playtime_tracker(
+    app: &tauri::AppHandle,
+    item_id: String,
+    mut child: Option<std::process::Child>,
+    watch_dir: Option<PathBuf>,
+    write_sidecar: bool,
+    use_launch_grace: bool,
+) {
+    let should_track = tracker_registry()
+        .lock()
+        .map(|mut set| set.insert(item_id.clone()))
+        .unwrap_or(false);
+    if !should_track {
+        return;
+    }
+    let _ = app.emit(
+        "game-running-changed",
+        serde_json::json!({
+            "item_id": item_id,
+            "running": true,
+        }),
+    );
+    let tracked_id = item_id;
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let _guard = TrackerGuard {
+            app: app_handle.clone(),
+            item_id: tracked_id.clone(),
+        };
+        let started = Instant::now();
+        let mut flushed_sec: i64 = 0;
+
+        #[cfg(windows)]
+        {
+            let mut direct_running = child.is_some();
+            loop {
+                std::thread::sleep(PLAYTIME_POLL_INTERVAL);
+                if direct_running {
+                    direct_running = child
+                        .as_mut()
+                        .map(|c| matches!(c.try_wait(), Ok(None)))
+                        .unwrap_or(false);
+                }
+                let dir_running = watch_dir
+                    .as_deref()
+                    .map(process_watch::any_process_in_dir)
+                    .unwrap_or(false);
+                let total_sec = started.elapsed().as_secs() as i64;
+                let past_grace = !use_launch_grace || started.elapsed() >= PLAYTIME_LAUNCH_GRACE;
+                if !direct_running && !dir_running && past_grace {
+                    break;
+                }
+                // 每 60 秒仅写一次数据库并刷新 UI，不写 .driveshelf.json 以避免频繁唤醒移动硬盘
+                let pending = total_sec - flushed_sec;
+                if pending >= PLAYTIME_FLUSH_INTERVAL_SEC {
+                    flush_play_time(&app_handle, &tracked_id, pending, false);
+                    flushed_sec += pending;
+                }
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            if let Some(mut c) = child {
+                let _ = c.wait();
+            }
+            let _ = watch_dir;
+            let _ = use_launch_grace;
+        }
+
+        let total_sec = started.elapsed().as_secs() as i64;
+        let remaining = total_sec - flushed_sec;
+        if remaining >= 1 {
+            flush_play_time(&app_handle, &tracked_id, remaining, write_sidecar);
+        } else if write_sidecar && flushed_sec >= 1 {
+            let st = app_handle.state::<AppState>();
+            let item_opt = st
+                .conn
+                .lock()
+                .ok()
+                .and_then(|conn| db::get_item(&conn, &st.paths, &tracked_id).ok());
+            if let Some(it) = item_opt {
+                sync_item_sidecar(&st.paths, &it);
+            }
+        }
+    });
+}
+
+/// 启动时扫描一次系统进程快照，若发现库内游戏仍在运行则自动重新接管计时（不增加启动次数、不阻塞窗口启动）。
+pub fn reattach_running_games(app: tauri::AppHandle) {
+    #[cfg(windows)]
+    std::thread::spawn(move || {
+        let proc_paths = process_watch::snapshot_running_process_paths();
+        if proc_paths.is_empty() {
+            return;
+        }
+        let state = app.state::<AppState>();
+        let cfg = load_config_inner(&state.paths);
+        let candidates: Vec<(String, PathBuf)> = {
+            let Ok(conn) = state.conn.lock() else {
+                return;
+            };
+            let query = ItemQuery {
+                media_type: Some("game".to_string()),
+                include_missing: Some(false),
+                limit: Some(5000),
+                ..Default::default()
+            };
+            let Ok(items) = db::query_items(&conn, &state.paths, &query) else {
+                return;
+            };
+            items
+                .into_iter()
+                .filter(|it| !it.is_collection)
+                .filter_map(|it| {
+                    let abs = resolve_item_abs(&state.paths, &it).ok()?;
+                    // 先用纯字符串快照匹配，避免唤醒休眠磁盘上的无关目录
+                    if abs.parent().is_some()
+                        && process_watch::dir_has_process_in_snapshot(&abs, &proc_paths)
+                        && abs.is_dir()
+                    {
+                        Some((it.id, abs))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for (item_id, abs) in candidates {
+            spawn_playtime_tracker(&app, item_id, None, Some(abs), cfg.write_sidecar, false);
+        }
+    });
+    #[cfg(not(windows))]
+    let _ = app;
 }
 
 fn flush_play_time(
@@ -354,7 +540,7 @@ pub async fn scan_library(
         if !reordered_ids.is_empty() {
             if let Ok(mut cache) = state.comic_cache.lock() {
                 for id in &reordered_ids {
-                    cache.entries.remove(id);
+                    cache.remove(id);
                 }
             }
             for id in &reordered_ids {
@@ -412,7 +598,7 @@ pub async fn scan_all_libraries(
             if !reordered_ids.is_empty() {
                 if let Ok(mut cache) = state.comic_cache.lock() {
                     for id in &reordered_ids {
-                        cache.entries.remove(id);
+                        cache.remove(id);
                     }
                 }
                 for id in &reordered_ids {
@@ -829,9 +1015,9 @@ pub fn delete_comic_item(
     };
 
     if let Ok(mut cache) = state.comic_cache.lock() {
-        cache.entries.remove(&item.id);
+        cache.remove(&item.id);
         for t in &targets {
-            cache.entries.remove(&t.id);
+            cache.remove(&t.id);
         }
     }
 
@@ -904,8 +1090,8 @@ pub fn delete_comic_volume(
     };
 
     if let Ok(mut cache) = state.comic_cache.lock() {
-        cache.entries.remove(&collection_id);
-        cache.entries.remove(&child.id);
+        cache.remove(&collection_id);
+        cache.remove(&child.id);
     }
 
     let (recycled_files, recycled_sidecars) = match resolve_item_abs(&state.paths, &child) {
@@ -981,86 +1167,20 @@ pub fn launch_item(
                     Command::new(&exe)
                 };
                 cmd.current_dir(work_dir);
-                let mut child = cmd.spawn().map_err(|e| format!("启动游戏失败: {e}"))?;
-                let should_track = tracker_registry()
-                    .lock()
-                    .map(|mut set| set.insert(item_id.clone()))
-                    .unwrap_or(false);
-                if should_track {
-                    let _ = app.emit(
-                        "game-running-changed",
-                        serde_json::json!({
-                            "item_id": item_id,
-                            "running": true,
-                        }),
-                    );
-                    let tracked_id = item_id.clone();
-                    let watch_dir = if abs.is_dir() && abs.parent().is_some() {
-                        Some(abs.clone())
-                    } else {
-                        None
-                    };
-                    let write_sidecar = cfg.write_sidecar;
-                    let app_handle = app.clone();
-                    std::thread::spawn(move || {
-                        let _guard = TrackerGuard {
-                            app: app_handle.clone(),
-                            item_id: tracked_id.clone(),
-                        };
-                        let started = Instant::now();
-                        let mut flushed_sec: i64 = 0;
-
-                        #[cfg(windows)]
-                        {
-                            let mut direct_running = true;
-                            loop {
-                                std::thread::sleep(PLAYTIME_POLL_INTERVAL);
-                                if direct_running {
-                                    direct_running = matches!(child.try_wait(), Ok(None));
-                                }
-                                let dir_running = watch_dir
-                                    .as_deref()
-                                    .map(process_watch::any_process_in_dir)
-                                    .unwrap_or(false);
-                                let total_sec = started.elapsed().as_secs() as i64;
-                                if !direct_running
-                                    && !dir_running
-                                    && started.elapsed() >= PLAYTIME_LAUNCH_GRACE
-                                {
-                                    break;
-                                }
-                                // 每 60 秒仅写一次数据库并刷新 UI，不写 .driveshelf.json 以避免频繁唤醒移动硬盘
-                                let pending = total_sec - flushed_sec;
-                                if pending >= PLAYTIME_FLUSH_INTERVAL_SEC {
-                                    flush_play_time(&app_handle, &tracked_id, pending, false);
-                                    flushed_sec += pending;
-                                }
-                            }
-                        }
-
-                        #[cfg(not(windows))]
-                        {
-                            let _ = child.wait();
-                            let _ = watch_dir;
-                        }
-
-                        let total_sec = started.elapsed().as_secs() as i64;
-                        let remaining = total_sec - flushed_sec;
-                        if remaining >= 1 {
-                            flush_play_time(&app_handle, &tracked_id, remaining, write_sidecar);
-                        } else if write_sidecar && flushed_sec >= 1 {
-                            let st = app_handle.state::<AppState>();
-                            let item_opt = st
-                                .conn
-                                .lock()
-                                .ok()
-                                .and_then(|conn| db::get_item(&conn, &st.paths, &tracked_id).ok());
-                            if let Some(it) = item_opt {
-                                sync_item_sidecar(&st.paths, &it);
-                            }
-                        }
-                    });
-                }
+                let child = cmd.spawn().map_err(|e| format!("启动游戏失败: {e}"))?;
+                let watch_dir = if abs.is_dir() && abs.parent().is_some() {
+                    Some(abs.clone())
+                } else {
+                    None
+                };
+                spawn_playtime_tracker(
+                    &app,
+                    item_id,
+                    Some(child),
+                    watch_dir,
+                    cfg.write_sidecar,
+                    true,
+                );
                 Ok(())
             } else {
                 Command::new("explorer")
@@ -1150,7 +1270,7 @@ pub fn merge_comic_collection(
         title.as_deref().unwrap_or(""),
     )?;
     if let Ok(mut cache) = state.comic_cache.lock() {
-        cache.entries.remove(&col.id);
+        cache.remove(&col.id);
     }
     Ok(col)
 }
@@ -1163,7 +1283,7 @@ pub fn split_comic_collection(
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let restored = db::split_comic_collection(&conn, &collection_id)?;
     if let Ok(mut cache) = state.comic_cache.lock() {
-        cache.entries.remove(&collection_id);
+        cache.remove(&collection_id);
     }
     Ok(restored)
 }
@@ -1296,7 +1416,7 @@ pub fn reorder_comic_folder_volumes(
 
     db::set_item_volume_order(&conn, &item_id, &volume_names)?;
     if let Ok(mut cache) = state.comic_cache.lock() {
-        cache.entries.remove(&item_id);
+        cache.remove(&item_id);
     }
 
     let next_first = volume_names.first().cloned();
@@ -1320,7 +1440,7 @@ pub fn reorder_collection_volumes(
 
     db::reorder_collection_volumes(&conn, &collection_id, &child_ids)?;
     if let Ok(mut cache) = state.comic_cache.lock() {
-        cache.entries.remove(&collection_id);
+        cache.remove(&collection_id);
     }
 
     let next_first = db::get_collection_volumes(&conn, &state.paths, &collection_id)?
@@ -1343,7 +1463,7 @@ pub fn append_comic_volumes_to_collection(
     let updated =
         db::append_comic_volumes_to_collection(&conn, &state.paths, &collection_id, &item_ids)?;
     if let Ok(mut cache) = state.comic_cache.lock() {
-        cache.entries.remove(&collection_id);
+        cache.remove(&collection_id);
     }
     Ok(updated)
 }
@@ -1362,7 +1482,7 @@ pub fn remove_volume_from_collection(
     let result =
         db::remove_volume_from_collection(&conn, &state.paths, &collection_id, &child_id)?;
     if let Ok(mut cache) = state.comic_cache.lock() {
-        cache.entries.remove(&collection_id);
+        cache.remove(&collection_id);
     }
     if result.is_some() && prev_first.as_deref() == Some(child_id.as_str()) {
         let _ = refresh_comic_cover_from_first_volume(&conn, &state.paths, &collection_id, false);
@@ -2077,6 +2197,51 @@ pub fn open_external_file(state: State<'_, AppState>, abs_path: String) -> Resul
             .map_err(|e| format!("外部打开失败: {e}"))?;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn get_backup_info(state: State<'_, AppState>) -> Result<BackupInfo, String> {
+    db::get_backup_info(&state.paths)
+}
+
+#[tauri::command]
+pub fn create_manual_backup(state: State<'_, AppState>) -> Result<BackupInfo, String> {
+    let _conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let _ = db::backup_snapshot(&state.paths, "manual", 10)?;
+    db::get_backup_info(&state.paths)
+}
+
+#[tauri::command]
+pub fn open_backups_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = &state.paths.backups_dir;
+    fs::create_dir_all(dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
+    Command::new("explorer")
+        .arg(dir)
+        .spawn()
+        .map_err(|e| format!("打开备份目录失败: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_missing_items(state: State<'_, AppState>) -> Result<Vec<MissingItemSummary>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    db::list_missing_items(&conn)
+}
+
+#[tauri::command]
+pub fn cleanup_missing_items(
+    state: State<'_, AppState>,
+    item_ids: Option<Vec<String>>,
+) -> Result<usize, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let _ = db::backup_snapshot(&state.paths, "before_cleanup_missing", 10);
+    db::cleanup_missing_items(&conn, item_ids.as_deref())
+}
+
+#[tauri::command]
+pub fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStats, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    db::get_library_stats(&conn)
 }
 
 #[cfg(test)]

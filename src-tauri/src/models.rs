@@ -399,3 +399,67 @@ pub struct NovelSearchHit {
     pub snippet: String,
     pub char_offset: usize,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupInfo {
+    pub backups_dir: String,
+    pub count: usize,
+    pub daily_count: usize,
+    pub snapshot_count: usize,
+    pub total_size: i64,
+    pub latest_name: Option<String>,
+    pub latest_mtime: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissingItemSummary {
+    pub id: String,
+    pub media_type: String,
+    pub title: String,
+    pub rel_path: String,
+    pub is_collection: bool,
+    pub parent_id: Option<String>,
+    pub file_size: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaTypeStats {
+    pub media_type: String,
+    pub cards: i64,
+    pub child_volumes: i64,
+    pub total_size: i64,
+    pub play_time_sec: i64,
+    pub rated_count: i64,
+    pub tagged_count: i64,
+    pub cleared_count: i64,
+    pub missing_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamedCount {
+    pub media_type: String,
+    pub name: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RatingBucket {
+    pub stars: i64,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryStats {
+    pub total_cards: i64,
+    pub total_size: i64,
+    pub total_play_time_sec: i64,
+    pub total_cleared: i64,
+    pub total_rated: i64,
+    pub total_tagged: i64,
+    pub total_missing: i64,
+    pub by_media: Vec<MediaTypeStats>,
+    pub rating_buckets: Vec<RatingBucket>,
+    pub top_circles: Vec<NamedCount>,
+    pub top_tags: Vec<NamedCount>,
+}

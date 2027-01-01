@@ -1,4 +1,7 @@
-use crate::models::{Item, ItemQuery, ItemUpdate, Library, Tag};
+use crate::models::{
+    BackupInfo, Item, ItemQuery, ItemUpdate, Library, LibraryStats, MediaTypeStats,
+    MissingItemSummary, NamedCount, RatingBucket, Tag,
+};
 use crate::portable::AppPaths;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
@@ -27,25 +30,122 @@ pub fn open_db(db_path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-pub fn backup_db(paths: &AppPaths, max_keep: usize) -> Result<(), String> {
-    if !paths.db_path.exists() {
-        return Ok(());
-    }
-    let ts = now_unix();
-    let dst = paths.backups_dir.join(format!("library_{ts}.db"));
-    fs::copy(&paths.db_path, &dst).map_err(|e| format!("备份数据库失败: {e}"))?;
+/// 将 Unix 时间戳转换为 `YYYYMMDD`（Howard Hinnant 公历换算，零外部依赖）。
+pub fn yyyymmdd_from_unix(ts: i64) -> String {
+    let days = ts.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}{m:02}{d:02}")
+}
 
-    let mut entries: Vec<_> = fs::read_dir(&paths.backups_dir)
-        .map_err(|e| format!("读取备份目录失败: {e}"))?
+fn prune_backups_with_prefix(dir: &Path, prefix: &str, max_keep: usize) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("db"))
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with(prefix) && name.ends_with(".db")
+        })
         .collect();
     entries.sort_by_key(|e| e.file_name());
     while entries.len() > max_keep {
         let oldest = entries.remove(0);
         let _ = fs::remove_file(oldest.path());
     }
+}
+
+/// 每日自动备份：同一天最多生成 1 份 `library_daily_YYYYMMDD.db`，避免连续重启冲掉旧备份。
+pub fn backup_db(paths: &AppPaths, max_keep_days: usize) -> Result<(), String> {
+    if !paths.db_path.exists() {
+        return Ok(());
+    }
+    let _ = fs::create_dir_all(&paths.backups_dir);
+    let day_tag = yyyymmdd_from_unix(now_unix());
+    let dst = paths.backups_dir.join(format!("library_daily_{day_tag}.db"));
+    if !dst.exists() {
+        fs::copy(&paths.db_path, &dst).map_err(|e| format!("备份数据库失败: {e}"))?;
+    }
+    prune_backups_with_prefix(&paths.backups_dir, "library_daily_", max_keep_days.max(1));
     Ok(())
+}
+
+/// 关键操作前/手动触发的独立快照备份：`library_snapshot_<reason>_<ts>.db`。
+pub fn backup_snapshot(paths: &AppPaths, reason: &str, max_keep: usize) -> Result<String, String> {
+    if !paths.db_path.exists() {
+        return Err("数据库文件尚未创建，无需备份".to_string());
+    }
+    let _ = fs::create_dir_all(&paths.backups_dir);
+    let clean_reason: String = reason
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let tag = if clean_reason.is_empty() {
+        "manual"
+    } else {
+        clean_reason.as_str()
+    };
+    let ts = now_unix();
+    let file_name = format!("library_snapshot_{tag}_{ts}.db");
+    let dst = paths.backups_dir.join(&file_name);
+    fs::copy(&paths.db_path, &dst).map_err(|e| format!("创建快照备份失败: {e}"))?;
+    prune_backups_with_prefix(&paths.backups_dir, "library_snapshot_", max_keep.max(1));
+    Ok(file_name)
+}
+
+pub fn get_backup_info(paths: &AppPaths) -> Result<BackupInfo, String> {
+    let mut count = 0usize;
+    let mut daily_count = 0usize;
+    let mut snapshot_count = 0usize;
+    let mut total_size = 0i64;
+    let mut latest: Option<(i64, String)> = None;
+
+    if let Ok(rd) = fs::read_dir(&paths.backups_dir) {
+        for entry in rd.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("db") {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            count += 1;
+            if name.starts_with("library_daily_") {
+                daily_count += 1;
+            } else if name.starts_with("library_snapshot_") || name.starts_with("library_before_") {
+                snapshot_count += 1;
+            }
+            total_size += meta.len() as i64;
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if latest.as_ref().map(|(prev, _)| mtime >= *prev).unwrap_or(true) {
+                latest = Some((mtime, name));
+            }
+        }
+    }
+
+    Ok(BackupInfo {
+        backups_dir: paths.backups_dir.to_string_lossy().into_owned(),
+        count,
+        daily_count,
+        snapshot_count,
+        total_size,
+        latest_name: latest.as_ref().map(|(_, n)| n.clone()),
+        latest_mtime: latest.map(|(t, _)| t),
+    })
 }
 
 fn init_schema(conn: &Connection) -> Result<(), String> {
@@ -135,7 +235,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_items_lib_type ON items(library_id, media_type);
         CREATE INDEX IF NOT EXISTS idx_items_code ON items(external_code);
         CREATE INDEX IF NOT EXISTS idx_items_missing ON items(missing);
-        CREATE INDEX IF NOT EXISTS idx_tags_ns_name ON tags(namespace, name);",
+        DROP INDEX IF EXISTS idx_tags_ns_name;",
     )
     .map_err(|e| format!("初始化数据库结构失败: {e}"))?;
 
@@ -707,7 +807,7 @@ fn migrate_tags_media_type_isolation(conn: &Connection) -> Result<(), String> {
              DROP TABLE tags;
              ALTER TABLE tags_new RENAME TO tags;
              ALTER TABLE item_tags_new RENAME TO item_tags;
-             CREATE INDEX IF NOT EXISTS idx_tags_ns_name ON tags(namespace, name);
+             DROP INDEX IF EXISTS idx_tags_ns_name;
              CREATE INDEX IF NOT EXISTS idx_tags_mt_ns_name ON tags(media_type, namespace, name);",
         )
         .map_err(|e| format!("替换新版 tags 表失败: {e}"))?;
@@ -889,10 +989,39 @@ pub fn set_item_tags(conn: &Connection, item_id: &str, raw_tags: &[String]) -> R
     let media_type = get_item_media_type(conn, item_id)?;
     conn.execute("DELETE FROM item_tags WHERE item_id = ?1", params![item_id])
         .map_err(|e| e.to_string())?;
+    let mut best_circle: Option<String> = None;
+    let mut other_tags: Vec<(String, String)> = Vec::new();
     for raw in raw_tags {
         let Some((ns, name)) = parse_tag_str(raw) else {
             continue;
         };
+        if ns == "circle" {
+            // 每部作品最多只允许一个社团/作者标签；若同时出现多个，优先保留更完整的名称（如含括号组合名）
+            let replace = match &best_circle {
+                None => true,
+                Some(prev) => {
+                    let prev_has_paren = prev.contains('(') || prev.contains('（');
+                    let cur_has_paren = name.contains('(') || name.contains('（');
+                    (cur_has_paren && !prev_has_paren)
+                        || (cur_has_paren == prev_has_paren && name.chars().count() > prev.chars().count())
+                }
+            };
+            if replace {
+                best_circle = Some(name);
+            }
+        } else {
+            other_tags.push((ns, name));
+        }
+    }
+    if let Some(circle_name) = best_circle {
+        let tag_id = ensure_tag_id(conn, &media_type, "circle", &circle_name)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
+            params![item_id, tag_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    for (ns, name) in other_tags {
         let tag_id = ensure_tag_id(conn, &media_type, &ns, &name)?;
         conn.execute(
             "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
@@ -1152,6 +1281,27 @@ pub fn batch_update_item_tags(
                     tag_id_cache.insert(mt, Some(id));
                     id
                 };
+                if ns == "circle" {
+                    // 社团/作者标签唯一：批量添加新作者时自动替换该条目原有的其他作者标签
+                    let removed = tx
+                        .execute(
+                            "DELETE FROM item_tags
+                             WHERE item_id = ?1 AND tag_id != ?2
+                               AND tag_id IN (SELECT id FROM tags WHERE namespace = 'circle')",
+                            params![item_id, tag_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if removed > 0 {
+                        tx.execute(
+                            "UPDATE items SET updated_at = ?1 WHERE id = ?2",
+                            params![now, item_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if !updated_ids.contains(item_id) {
+                            updated_ids.push(item_id.clone());
+                        }
+                    }
+                }
                 let inserted = tx
                     .execute(
                         "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
@@ -1164,7 +1314,9 @@ pub fn batch_update_item_tags(
                         params![now, item_id],
                     )
                     .map_err(|e| e.to_string())?;
-                    updated_ids.push(item_id.clone());
+                    if !updated_ids.contains(item_id) {
+                        updated_ids.push(item_id.clone());
+                    }
                 }
             }
             tx.commit().map_err(|e| format!("提交批量添加失败: {e}"))?;
@@ -1238,6 +1390,16 @@ pub fn toggle_item_tag(
         )
         .map_err(|e| e.to_string())?;
     } else {
+        // 每部作品只有一个社团/作者标签：添加新社团/作者时自动替换原有的，避免出现两个作者标签
+        if tag.namespace == "circle" {
+            conn.execute(
+                "DELETE FROM item_tags
+                 WHERE item_id = ?1 AND tag_id != ?2
+                   AND tag_id IN (SELECT id FROM tags WHERE namespace = 'circle')",
+                params![item_id, tag.id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         conn.execute(
             "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
             params![item_id, tag.id],
@@ -2539,6 +2701,233 @@ pub fn sync_collection_statuses(conn: &Connection, library_id: i64) -> Result<()
     Ok(())
 }
 
+/// 列出数据库中所有标记为 missing = 1 的失效记录（仅供核对与按需清理，绝不触碰磁盘文件）。
+pub fn list_missing_items(conn: &Connection) -> Result<Vec<MissingItemSummary>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, media_type, title, rel_path, is_collection, parent_id, file_size, updated_at
+             FROM items
+             WHERE missing = 1
+             ORDER BY media_type ASC, title COLLATE NOCASE ASC",
+        )
+        .map_err(|e| format!("查询缺失记录失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(MissingItemSummary {
+                id: r.get(0)?,
+                media_type: r.get(1)?,
+                title: r.get(2)?,
+                rel_path: r.get(3)?,
+                is_collection: r.get::<_, i64>(4)? != 0,
+                parent_id: r.get(5)?,
+                file_size: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })
+        .map_err(|e| format!("读取缺失记录失败: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// 删除数据库中的缺失记录（强制限定 `WHERE missing = 1`，绝不可能误删正常条目，也不会动硬盘文件）。
+pub fn cleanup_missing_items(
+    conn: &Connection,
+    item_ids: Option<&[String]>,
+) -> Result<usize, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let deleted = if let Some(ids) = item_ids {
+        let mut total = 0usize;
+        for id in ids {
+            total += tx
+                .execute(
+                    "DELETE FROM items WHERE id = ?1 AND missing = 1",
+                    params![id],
+                )
+                .map_err(|e| format!("删除缺失记录失败: {e}"))?;
+        }
+        total
+    } else {
+        tx.execute("DELETE FROM items WHERE missing = 1", [])
+            .map_err(|e| format!("批量清理缺失记录失败: {e}"))?
+    };
+    tx.commit().map_err(|e| format!("提交清理缺失记录失败: {e}"))?;
+    Ok(deleted)
+}
+
+/// 统计全库概览（分类数量、体积、游玩时长、通关数、星级分布、Top 社团/作者与标签）。
+pub fn get_library_stats(conn: &Connection) -> Result<LibraryStats, String> {
+    let order = ["game", "comic", "novel", "video", "audio"];
+    let mut by_media_map: std::collections::HashMap<String, MediaTypeStats> = order
+        .iter()
+        .map(|mt| {
+            (
+                mt.to_string(),
+                MediaTypeStats {
+                    media_type: mt.to_string(),
+                    cards: 0,
+                    child_volumes: 0,
+                    total_size: 0,
+                    play_time_sec: 0,
+                    rated_count: 0,
+                    tagged_count: 0,
+                    cleared_count: 0,
+                    missing_count: 0,
+                },
+            )
+        })
+        .collect();
+
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT
+                    i.media_type,
+                    SUM(CASE WHEN i.missing = 0 AND i.parent_id IS NULL THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN i.missing = 0 AND i.parent_id IS NOT NULL THEN 1 ELSE 0 END),
+                    COALESCE(SUM(CASE WHEN i.missing = 0 AND i.parent_id IS NULL THEN i.file_size ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN i.missing = 0 AND i.parent_id IS NULL THEN i.play_time_sec ELSE 0 END), 0),
+                    SUM(CASE WHEN i.missing = 0 AND i.parent_id IS NULL AND i.rating IS NOT NULL AND i.rating > 0 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN i.missing = 0 AND i.parent_id IS NULL AND EXISTS(SELECT 1 FROM item_tags it WHERE it.item_id = i.id) THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN i.missing = 0 AND i.parent_id IS NULL AND i.is_cleared = 1 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN i.missing = 1 THEN 1 ELSE 0 END)
+                 FROM items i
+                 GROUP BY i.media_type",
+            )
+            .map_err(|e| format!("查询分类统计失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(MediaTypeStats {
+                    media_type: r.get(0)?,
+                    cards: r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                    child_volumes: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    total_size: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    play_time_sec: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    rated_count: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    tagged_count: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                    cleared_count: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                    missing_count: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let st = row.map_err(|e| e.to_string())?;
+            by_media_map.insert(st.media_type.clone(), st);
+        }
+    }
+
+    let by_media: Vec<MediaTypeStats> = order
+        .iter()
+        .filter_map(|mt| by_media_map.remove(*mt))
+        .collect();
+
+    let mut total_cards = 0i64;
+    let mut total_size = 0i64;
+    let mut total_play_time_sec = 0i64;
+    let mut total_cleared = 0i64;
+    let mut total_rated = 0i64;
+    let mut total_tagged = 0i64;
+    let mut total_missing = 0i64;
+    for st in &by_media {
+        total_cards += st.cards;
+        total_size += st.total_size;
+        total_play_time_sec += st.play_time_sec;
+        total_cleared += st.cleared_count;
+        total_rated += st.rated_count;
+        total_tagged += st.tagged_count;
+        total_missing += st.missing_count;
+    }
+
+    let mut star_counts = [0i64; 5];
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT CAST(ROUND(rating) AS INTEGER) AS s, COUNT(*)
+                 FROM items
+                 WHERE missing = 0 AND parent_id IS NULL AND rating IS NOT NULL AND rating > 0
+                 GROUP BY s",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows.filter_map(|r| r.ok()) {
+            if (1..=5).contains(&row.0) {
+                star_counts[(row.0 - 1) as usize] += row.1;
+            }
+        }
+    }
+    let rating_buckets: Vec<RatingBucket> = (1..=5)
+        .rev()
+        .map(|s| RatingBucket {
+            stars: s,
+            count: star_counts[(s - 1) as usize],
+        })
+        .collect();
+
+    let top_circles: Vec<NamedCount> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.media_type, t.name, COUNT(DISTINCT i.id) AS cnt
+                 FROM tags t
+                 JOIN item_tags it ON it.tag_id = t.id
+                 JOIN items i ON i.id = it.item_id
+                 WHERE t.namespace = 'circle' AND i.missing = 0 AND i.parent_id IS NULL AND i.media_type = t.media_type
+                 GROUP BY t.id
+                 ORDER BY cnt DESC, t.name COLLATE NOCASE ASC
+                 LIMIT 10",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(NamedCount {
+                    media_type: r.get(0)?,
+                    name: r.get(1)?,
+                    count: r.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+
+    let top_tags: Vec<NamedCount> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.media_type, t.name, COUNT(DISTINCT i.id) AS cnt
+                 FROM tags t
+                 JOIN item_tags it ON it.tag_id = t.id
+                 JOIN items i ON i.id = it.item_id
+                 WHERE t.namespace = 'tag' AND i.missing = 0 AND i.parent_id IS NULL AND i.media_type = t.media_type
+                 GROUP BY t.id
+                 ORDER BY cnt DESC, t.name COLLATE NOCASE ASC
+                 LIMIT 12",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(NamedCount {
+                    media_type: r.get(0)?,
+                    name: r.get(1)?,
+                    count: r.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+
+    Ok(LibraryStats {
+        total_cards,
+        total_size,
+        total_play_time_sec,
+        total_cleared,
+        total_rated,
+        total_tagged,
+        total_missing,
+        by_media,
+        rating_buckets,
+        top_circles,
+        top_tags,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3318,5 +3707,131 @@ mod tests {
         assert_eq!(total, 5400);
         let g1_after = get_item(&conn, &paths, "g1").unwrap();
         assert_eq!(g1_after.play_time_sec, 5400);
+    }
+
+    #[test]
+    fn test_single_circle_enforcement_on_set_toggle_and_batch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_exe_dir(tmp.path()).unwrap();
+        let conn = open_db(&paths.db_path).unwrap();
+        let lib = add_library(&conn, "漫画", "comic", Some("F"), Some("1111-2222"), "漫画", "auto").unwrap();
+        let now = now_unix();
+        conn.execute(
+            "INSERT INTO items (id, library_id, media_type, title, rel_path, created_at, updated_at)
+             VALUES ('c1', ?1, 'comic', '测试本', 'c1.zip', ?2, ?2)",
+            params![lib.id, now],
+        )
+        .unwrap();
+
+        // set_item_tags 传入多个 circle 时仅保留更完整的合写形式
+        set_item_tags(
+            &conn,
+            "c1",
+            &[
+                "circle:立花オミナ".to_string(),
+                "circle:しまぱん (立花オミナ)".to_string(),
+                "纯爱".to_string(),
+            ],
+        )
+        .unwrap();
+        let c1 = get_item(&conn, &paths, "c1").unwrap();
+        let circles: Vec<&str> = c1
+            .tags
+            .iter()
+            .filter(|t| t.namespace == "circle")
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(circles, vec!["しまぱん (立花オミナ)"]);
+        assert!(c1.tags.iter().any(|t| t.namespace == "tag" && t.name == "纯爱"));
+
+        // toggle_item_tag 添加新 circle 时自动替换旧 circle
+        let c1 = toggle_item_tag(&conn, &paths, "c1", "circle:新作者").unwrap();
+        let circles: Vec<&str> = c1
+            .tags
+            .iter()
+            .filter(|t| t.namespace == "circle")
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(circles, vec!["新作者"]);
+
+        // batch_update_item_tags (add) 添加新 circle 时同样自动替换旧 circle
+        batch_update_item_tags(&conn, &["c1".to_string()], "circle:最终作者", "add").unwrap();
+        let c1 = get_item(&conn, &paths, "c1").unwrap();
+        let circles: Vec<&str> = c1
+            .tags
+            .iter()
+            .filter(|t| t.namespace == "circle")
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(circles, vec!["最终作者"]);
+    }
+
+    #[test]
+    fn test_daily_backup_and_snapshot_rotation() {
+        assert_eq!(yyyymmdd_from_unix(0), "19700101");
+        assert_eq!(yyyymmdd_from_unix(1_798_761_600), "20270101");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_exe_dir(tmp.path()).unwrap();
+        let _conn = open_db(&paths.db_path).unwrap();
+
+        // 同一天连续调用两次 backup_db 只会保留 1 份 daily 文件
+        backup_db(&paths, 7).unwrap();
+        backup_db(&paths, 7).unwrap();
+        let snap_name = backup_snapshot(&paths, "manual", 10).unwrap();
+        assert!(snap_name.starts_with("library_snapshot_manual_"));
+
+        let info = get_backup_info(&paths).unwrap();
+        assert_eq!(info.daily_count, 1);
+        assert_eq!(info.snapshot_count, 1);
+        assert_eq!(info.count, 2);
+        assert!(info.total_size > 0);
+    }
+
+    #[test]
+    fn test_missing_cleanup_and_library_stats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_exe_dir(tmp.path()).unwrap();
+        let conn = open_db(&paths.db_path).unwrap();
+        let g_lib = add_library(&conn, "游戏", "game", Some("F"), Some("1111-2222"), "游戏", "auto").unwrap();
+        let c_lib = add_library(&conn, "漫画", "comic", Some("F"), Some("1111-2222"), "漫画", "auto").unwrap();
+        let now = now_unix();
+
+        conn.execute(
+            "INSERT INTO items (id, library_id, media_type, title, rel_path, file_size, rating, play_time_sec, is_cleared, missing, created_at, updated_at)
+             VALUES ('g_ok', ?1, 'game', '正常游戏', 'ok', 1000, 5.0, 3600, 1, 0, ?2, ?2),
+                    ('g_miss', ?1, 'game', '缺失游戏', 'miss', 500, NULL, 0, 0, 1, ?2, ?2)",
+            params![g_lib.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items (id, library_id, media_type, title, rel_path, file_size, rating, missing, created_at, updated_at)
+             VALUES ('c_ok', ?1, 'comic', '正常漫画', 'c_ok.zip', 200, 4.0, 0, ?2, ?2)",
+            params![c_lib.id, now],
+        )
+        .unwrap();
+        set_item_tags(&conn, "g_ok", &["circle:A社".to_string(), "RPG".to_string()]).unwrap();
+        set_item_tags(&conn, "c_ok", &["circle:B作者".to_string(), "纯爱".to_string()]).unwrap();
+
+        let stats = get_library_stats(&conn).unwrap();
+        assert_eq!(stats.total_cards, 2);
+        assert_eq!(stats.total_size, 1200);
+        assert_eq!(stats.total_play_time_sec, 3600);
+        assert_eq!(stats.total_cleared, 1);
+        assert_eq!(stats.total_rated, 2);
+        assert_eq!(stats.total_tagged, 2);
+        assert_eq!(stats.total_missing, 1);
+        assert_eq!(stats.top_circles.len(), 2);
+        assert_eq!(stats.top_tags.len(), 2);
+
+        let missing = list_missing_items(&conn).unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].id, "g_miss");
+
+        // 即使误传正常条目 ID，也绝不会删除 missing = 0 的记录
+        let deleted = cleanup_missing_items(&conn, Some(&["g_ok".to_string(), "g_miss".to_string()])).unwrap();
+        assert_eq!(deleted, 1);
+        assert!(get_item(&conn, &paths, "g_ok").is_ok());
+        assert!(list_missing_items(&conn).unwrap().is_empty());
     }
 }

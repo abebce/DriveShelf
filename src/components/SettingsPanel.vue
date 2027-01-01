@@ -1,10 +1,20 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { onMounted, ref, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
-import { FolderOpen, FolderPlus, Layers, RefreshCw, Save, Trash2 } from 'lucide-vue-next'
+import {
+  AlertTriangle,
+  Archive,
+  FolderOpen,
+  FolderPlus,
+  Layers,
+  RefreshCw,
+  Save,
+  Trash2,
+} from 'lucide-vue-next'
 import { useLibraryStore } from '../stores/library'
-import type { AppConfig, MediaType } from '../types'
-import { MEDIA_LABELS } from '../utils/format'
+import type { AppConfig, BackupInfo, MediaType, MissingItemSummary } from '../types'
+import { formatBytes, MEDIA_LABELS } from '../utils/format'
 
 const store = useLibraryStore()
 
@@ -12,6 +22,87 @@ const newName = ref('')
 const newType = ref<MediaType>('game')
 const newPath = ref('')
 const form = ref<AppConfig>({ ...store.config })
+
+const backupInfo = ref<BackupInfo | null>(null)
+const backingUp = ref(false)
+const missingItems = ref<MissingItemSummary[]>([])
+const loadingMissing = ref(false)
+const cleaningMissing = ref(false)
+const showMissingList = ref(false)
+const confirmCleanAll = ref(false)
+
+async function loadMaintenanceInfo() {
+  loadingMissing.value = true
+  try {
+    const [bInfo, mList] = await Promise.all([
+      invoke<BackupInfo>('get_backup_info'),
+      invoke<MissingItemSummary[]>('list_missing_items'),
+    ])
+    backupInfo.value = bInfo
+    missingItems.value = mList
+  } catch (e) {
+    store.showToast(`读取维护信息失败: ${String(e)}`, 'error')
+  } finally {
+    loadingMissing.value = false
+  }
+}
+
+async function handleManualBackup() {
+  backingUp.value = true
+  try {
+    backupInfo.value = await invoke<BackupInfo>('create_manual_backup')
+    store.showToast('已创建手动数据库快照', 'success')
+  } catch (e) {
+    store.showToast(`备份失败: ${String(e)}`, 'error')
+  } finally {
+    backingUp.value = false
+  }
+}
+
+async function handleOpenBackups() {
+  try {
+    await invoke('open_backups_folder')
+  } catch (e) {
+    store.showToast(`打开备份目录失败: ${String(e)}`, 'error')
+  }
+}
+
+async function handleCleanOneMissing(item: MissingItemSummary) {
+  cleaningMissing.value = true
+  try {
+    const count = await invoke<number>('cleanup_missing_items', { itemIds: [item.id] })
+    store.showToast(`已清理 ${count} 条失效记录（未触碰硬盘文件）`, 'success')
+    await loadMaintenanceInfo()
+  } catch (e) {
+    store.showToast(`清理失败: ${String(e)}`, 'error')
+  } finally {
+    cleaningMissing.value = false
+  }
+}
+
+async function handleCleanAllMissing() {
+  cleaningMissing.value = true
+  try {
+    const count = await invoke<number>('cleanup_missing_items', { itemIds: null })
+    confirmCleanAll.value = false
+    showMissingList.value = false
+    store.showToast(`已清理 ${count} 条失效记录（清理前已自动快照备份）`, 'success')
+    await loadMaintenanceInfo()
+  } catch (e) {
+    store.showToast(`批量清理失败: ${String(e)}`, 'error')
+  } finally {
+    cleaningMissing.value = false
+  }
+}
+
+function formatTime(unixSec: number | null | undefined): string {
+  if (!unixSec) return '暂无'
+  return new Date(unixSec * 1000).toLocaleString('zh-CN', { hour12: false })
+}
+
+onMounted(() => {
+  loadMaintenanceInfo()
+})
 
 watch(
   () => store.config,
@@ -113,6 +204,139 @@ async function handleAddLib() {
             <RefreshCw class="w-3.5 h-3.5" :class="store.scanning ? 'animate-spin' : ''" />
             立即刷新
           </button>
+        </div>
+      </div>
+
+      <!-- Database Backup -->
+      <div class="rounded-xl border border-ds-hairline bg-ds-surface p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div class="space-y-1">
+          <div class="text-sm font-medium text-ds-primary flex items-center gap-2">
+            <Archive class="w-4 h-4 text-ds-accent" />
+            数据库备份（每日自动留 1 份，保留 7 天）
+          </div>
+          <p v-if="backupInfo" class="text-xs text-ds-secondary leading-relaxed">
+            共 <strong>{{ backupInfo.count }}</strong> 份备份（每日自动 {{ backupInfo.daily_count }} / 快照 {{ backupInfo.snapshot_count }}，共 {{ formatBytes(backupInfo.total_size) }}）；最新备份：{{ formatTime(backupInfo.latest_mtime) }}
+          </p>
+          <p v-else class="text-xs text-ds-muted">正在读取备份信息...</p>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-ds-subtle hover:bg-ds-hover text-xs text-ds-primary transition disabled:opacity-55"
+            :disabled="backingUp"
+            @click="handleManualBackup"
+          >
+            <Save class="w-3.5 h-3.5 text-ds-accent" />
+            {{ backingUp ? '备份中...' : '立即备份' }}
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-ds-subtle hover:bg-ds-hover text-xs text-ds-primary transition"
+            @click="handleOpenBackups"
+          >
+            <FolderOpen class="w-3.5 h-3.5 text-ds-secondary" />
+            打开目录
+          </button>
+        </div>
+      </div>
+
+      <!-- Missing Records Cleanup -->
+      <div class="rounded-xl border border-ds-hairline bg-ds-surface p-4 space-y-3">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div class="space-y-1">
+            <div class="text-sm font-medium text-ds-primary flex items-center gap-2">
+              <AlertTriangle
+                class="w-4 h-4"
+                :class="missingItems.length > 0 ? 'text-amber-500' : 'text-emerald-500'"
+              />
+              缺失记录核对与清理
+            </div>
+            <p class="text-xs text-ds-secondary leading-relaxed">
+              <template v-if="loadingMissing">正在检查缺失记录...</template>
+              <template v-else-if="missingItems.length === 0">
+                当前数据库很干净，没有找不到原文件的失效记录。
+              </template>
+              <template v-else>
+                发现 <strong>{{ missingItems.length }}</strong> 条找不到原文件的旧记录（多为改名、合并或删除后残留）。清理时<strong>只移除数据库记录，绝不碰硬盘文件</strong>，且清理前会自动快照备份。
+              </template>
+            </p>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              v-if="missingItems.length > 0"
+              type="button"
+              class="px-3 py-1.5 rounded-lg border border-ds-subtle hover:bg-ds-hover text-xs text-ds-primary transition"
+              @click="showMissingList = !showMissingList"
+            >
+              {{ showMissingList ? '收起清单' : '查看清单' }}
+            </button>
+            <button
+              v-if="missingItems.length > 0 && !confirmCleanAll"
+              type="button"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 text-xs font-medium transition disabled:opacity-55"
+              :disabled="cleaningMissing"
+              @click="confirmCleanAll = true"
+            >
+              <Trash2 class="w-3.5 h-3.5" />
+              一键清理全部
+            </button>
+            <template v-else-if="missingItems.length > 0 && confirmCleanAll">
+              <button
+                type="button"
+                class="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition disabled:opacity-55"
+                :disabled="cleaningMissing"
+                @click="handleCleanAllMissing"
+              >
+                确认删除 {{ missingItems.length }} 条记录
+              </button>
+              <button
+                type="button"
+                class="px-2.5 py-1.5 rounded-lg border border-ds-subtle hover:bg-ds-hover text-xs text-ds-secondary transition"
+                @click="confirmCleanAll = false"
+              >
+                取消
+              </button>
+            </template>
+            <button
+              type="button"
+              class="p-1.5 rounded-lg border border-ds-subtle text-ds-secondary hover:text-ds-primary hover:bg-ds-hover transition"
+              title="重新检查"
+              @click="loadMaintenanceInfo"
+            >
+              <RefreshCw class="w-3.5 h-3.5" :class="loadingMissing ? 'animate-spin' : ''" />
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="showMissingList && missingItems.length > 0"
+          class="border-t border-ds-hairline pt-2.5 max-h-64 overflow-y-auto divide-y divide-ds-hairline"
+        >
+          <div
+            v-for="item in missingItems"
+            :key="item.id"
+            class="py-2 flex items-center justify-between gap-3 text-xs"
+          >
+            <div class="min-w-0">
+              <div class="font-medium text-ds-primary flex items-center gap-2">
+                <span class="text-[10px] px-1.5 py-0.5 rounded bg-ds-inset border border-ds-hairline text-ds-secondary shrink-0">
+                  {{ MEDIA_LABELS[item.media_type] }}
+                </span>
+                <span class="truncate">{{ item.title }}</span>
+              </div>
+              <div class="text-[11px] font-mono text-ds-muted truncate mt-0.5">
+                {{ item.rel_path }}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="px-2 py-1 rounded text-[11px] text-rose-500 hover:bg-rose-500/10 transition shrink-0 disabled:opacity-55"
+              :disabled="cleaningMissing"
+              @click="handleCleanOneMissing(item)"
+            >
+              移除记录
+            </button>
+          </div>
         </div>
       </div>
     </section>

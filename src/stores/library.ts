@@ -174,7 +174,7 @@ export const useLibraryStore = defineStore('library', () => {
   const tags = ref<Tag[]>([])
   const runningGameIds = ref<string[]>([])
 
-  const activeNav = ref<MediaType | 'settings'>(initialMedia)
+  const activeNav = ref<MediaType | 'settings' | 'stats'>(initialMedia)
   const activeVideoCategory = ref<'all' | 'movie' | 'series'>(initialState.activeVideoCategory)
   const activeLibraryId = ref<number | null>(null)
   const searchQuery = ref('')
@@ -193,7 +193,7 @@ export const useLibraryStore = defineStore('library', () => {
   }
 
   function snapshotCurrentMediaView() {
-    if (switchingNav || activeNav.value === 'settings') return
+    if (switchingNav || activeNav.value === 'settings' || activeNav.value === 'stats') return
     const nav = activeNav.value
     perMediaState.value = {
       ...perMediaState.value,
@@ -307,19 +307,19 @@ export const useLibraryStore = defineStore('library', () => {
     untaggedOnly.value = false
   }
 
-  function switchNav(nav: MediaType | 'settings') {
+  function switchNav(nav: MediaType | 'settings' | 'stats') {
     const changed = activeNav.value !== nav
     if (!changed) return
 
     // Save departing tab state before restoring target tab state
-    if (activeNav.value !== 'settings') {
+    if (activeNav.value !== 'settings' && activeNav.value !== 'stats') {
       snapshotCurrentMediaView()
     }
 
     switchingNav = true
     activeNav.value = nav
     activeLibraryId.value = null
-    if (nav !== 'settings') {
+    if (nav !== 'settings' && nav !== 'stats') {
       const saved = perMediaState.value[nav] ?? defaultViewStateFor(nav)
       sortBy.value = saved.sortBy
       ratingFilter.value = saved.ratingFilter
@@ -410,7 +410,7 @@ export const useLibraryStore = defineStore('library', () => {
   }
 
   async function refreshAll() {
-    if (activeNav.value === 'settings') return
+    if (activeNav.value === 'settings' || activeNav.value === 'stats') return
     loading.value = true
     try {
       const mediaType = activeNav.value
@@ -418,22 +418,33 @@ export const useLibraryStore = defineStore('library', () => {
         activeNav.value === 'video' && activeVideoCategory.value !== 'all'
           ? activeVideoCategory.value
           : undefined
+      const baseQuery = {
+        media_type: mediaType,
+        category,
+        library_id: activeLibraryId.value ?? undefined,
+        search: searchQuery.value.trim() || undefined,
+        tag_filters: selectedTagFilters.value,
+        rating_filter: ratingFilter.value !== 'all' ? ratingFilter.value : undefined,
+        cleared_filter: clearedFilter.value !== 'all' ? clearedFilter.value : undefined,
+        untagged_only: untaggedOnly.value ? true : undefined,
+        review_filter: reviewFilter.value !== 'all' ? reviewFilter.value : undefined,
+        sort_by: sortBy.value,
+      }
+      const fetchAllItems = async (): Promise<Item[]> => {
+        const pageSize = 500
+        const maxPages = 40 // 最多安全加载 20,000 条，避免旧 LIMIT 500 截断
+        const out: Item[] = []
+        for (let page = 0; page < maxPages; page += 1) {
+          const chunk = await invoke<Item[]>('query_items', {
+            query: { ...baseQuery, limit: pageSize, offset: page * pageSize },
+          })
+          out.push(...chunk)
+          if (chunk.length < pageSize) break
+        }
+        return out
+      }
       const [fetchedItems, fetchedTags, fetchedLibs] = await Promise.all([
-        invoke<Item[]>('query_items', {
-          query: {
-            media_type: mediaType,
-            category,
-            library_id: activeLibraryId.value ?? undefined,
-            search: searchQuery.value.trim() || undefined,
-            tag_filters: selectedTagFilters.value,
-            rating_filter: ratingFilter.value !== 'all' ? ratingFilter.value : undefined,
-            cleared_filter: clearedFilter.value !== 'all' ? clearedFilter.value : undefined,
-            untagged_only: untaggedOnly.value ? true : undefined,
-            review_filter: reviewFilter.value !== 'all' ? reviewFilter.value : undefined,
-            sort_by: sortBy.value,
-            limit: 2000,
-          },
-        }),
+        fetchAllItems(),
         invoke<Tag[]>('list_tags', { mediaType }),
         invoke<Library[]>('list_libraries'),
       ])
@@ -955,7 +966,8 @@ export const useLibraryStore = defineStore('library', () => {
   async function createTag(rawTag: string) {
     const clean = rawTag.trim()
     if (!clean) return
-    const mediaType: MediaType = activeNav.value === 'settings' ? 'game' : activeNav.value
+    const mediaType: MediaType =
+      activeNav.value === 'settings' || activeNav.value === 'stats' ? 'game' : activeNav.value
     try {
       const created = await invoke<Tag>('create_tag', { mediaType, rawTag: clean })
       showToast(`已新建「${created.name}」`, 'success')
@@ -1020,7 +1032,8 @@ export const useLibraryStore = defineStore('library', () => {
   }
 
   async function reorderTags(namespace: TagNamespace, orderedTagIds: number[]) {
-    const mediaType: MediaType = activeNav.value === 'settings' ? 'game' : activeNav.value
+    const mediaType: MediaType =
+      activeNav.value === 'settings' || activeNav.value === 'stats' ? 'game' : activeNav.value
     // 乐观更新本地顺序，拖拽松手零延迟
     const orderMap = new Map<number, number>()
     orderedTagIds.forEach((id, idx) => orderMap.set(id, idx + 1))
@@ -1091,7 +1104,8 @@ export const useLibraryStore = defineStore('library', () => {
       const idx = items.value.findIndex((i) => i.id === itemId)
       if (idx >= 0) items.value[idx] = updated
       // 同步刷新左侧 Tag 计数，但不闪烁列表
-      const mediaType = activeNav.value === 'settings' ? null : activeNav.value
+      const mediaType =
+        activeNav.value === 'settings' || activeNav.value === 'stats' ? null : activeNav.value
       tags.value = await invoke<Tag[]>('list_tags', { mediaType })
     } catch (e) {
       showToast(String(e), 'error')

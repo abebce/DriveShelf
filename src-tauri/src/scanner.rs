@@ -31,8 +31,9 @@ const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", 
 const AUDIO_EXTS: &[&str] = &["mp3", "flac", "wav", "m4a", "ogg", "opus", "aac", "wma"];
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 
-static HASH_CIRCLE_ASCII_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^#([A-Za-z0-9'&._-]+(?: [A-Za-z0-9'&._-]+)*)(?:\s+[^\x00-\x7F])").unwrap());
+static HASH_CIRCLE_ASCII_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^#([A-Za-z0-9'&._-]+(?: [A-Za-z0-9'&._-]+)*)(?:\s+\S*[^\x00-\x7F])").unwrap()
+});
 static HASH_CIRCLE_SIMPLE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^#([^\s]+)\s+").unwrap());
 static COMIC_LEADING_PAREN_RE: Lazy<Regex> =
@@ -727,8 +728,19 @@ pub fn strip_trailing_comic_brackets(raw: &str) -> String {
     s.trim().to_string()
 }
 
+fn normalize_author_name(raw: &str) -> String {
+    let cleaned = raw
+        .trim()
+        .replace("_(", " (")
+        .replace(")_", ") ")
+        .replace("_（", " (")
+        .replace("）_", ") ");
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// 从漫画文件名/标题跳过开头**所有**非作者前缀（如 `(C103)`、`(FF47)`、`[OMO&鬼畜王汉化組]`、`[Digital]`），
-/// 提取真正的作者/社团标签，并剥离末尾 `[中国翻訳]`/`[DL版]`/`[汉化组]` 等标签得到干净显示标题。
+/// 提取唯一的作者/社团标签（智能合并 `[作者][社团]` 双括号并规整 `COMEX_(珍緑)` 等下划线），
+/// 并剥离末尾 `[中国翻訳]`/`[DL版]`/`[汉化组]` 等标签得到干净显示标题。
 pub fn parse_comic_title_and_author(raw: &str) -> (String, Option<String>) {
     let mut rest = raw.trim();
     let mut author: Option<String> = None;
@@ -746,21 +758,31 @@ pub fn parse_comic_title_and_author(raw: &str) -> (String, Option<String>) {
             break;
         }
         if let Some(cap) = COMIC_LEADING_BRACKET_RE.captures(rest) {
-            let inner = cap[1].trim();
+            let inner = normalize_author_name(&cap[1]);
             let after = rest[cap.get(0).unwrap().end()..].trim_start();
             if after.is_empty() {
                 break;
             }
-            if is_non_author_bracket_tag(inner) {
+            if is_non_author_bracket_tag(&inner) {
                 rest = after;
                 continue;
             }
-            if author.is_none() {
-                author = Some(inner.to_string());
-                rest = after;
-                continue;
+            match author {
+                None => {
+                    author = Some(inner);
+                    rest = after;
+                    continue;
+                }
+                Some(ref prev) => {
+                    // 连续两个非汉化组方括号（如 `[立花オミナ][しまぱん]`）合并为唯一作者标签 `しまぱん (立花オミナ)`
+                    if !prev.contains('(') && !prev.contains('（') && !inner.is_empty() {
+                        author = Some(format!("{inner} ({prev})"));
+                        rest = after;
+                        continue;
+                    }
+                    break;
+                }
             }
-            break;
         }
         break;
     }
@@ -805,11 +827,7 @@ pub fn analyze_comic_title_cleanup(item: &Item) -> Option<CleanupProposal> {
     };
     let detected_author = author_from_title.clone().or(author_from_path);
 
-    let has_circle_tag = detected_author.as_deref().map_or(true, |a| {
-        item.tags
-            .iter()
-            .any(|t| t.namespace == "circle" && t.name.eq_ignore_ascii_case(a))
-    });
+    let has_circle_tag = item.tags.iter().any(|t| t.namespace == "circle");
     let proposed_circle_tag = if !has_circle_tag {
         detected_author
     } else {
@@ -1066,11 +1084,7 @@ pub fn analyze_title_cleanup(item: &Item) -> Option<CleanupProposal> {
     let circle_from_path = extract_hash_circle(&item.rel_path);
     let detected_circle = circle_from_title.clone().or(circle_from_path);
 
-    let has_circle_tag = detected_circle.as_deref().map_or(true, |c| {
-        item.tags
-            .iter()
-            .any(|t| t.namespace == "circle" && t.name.eq_ignore_ascii_case(c))
-    });
+    let has_circle_tag = item.tags.iter().any(|t| t.namespace == "circle");
     let proposed_circle_tag = if !has_circle_tag {
         detected_circle.clone()
     } else {
@@ -2072,10 +2086,7 @@ fn auto_cleanup_library_items(
                 let ch_author = item_author_hint(ch)
                     .or_else(|| parse_comic_title_and_author(strip_archive_ext(&ch.rel_path)).1);
                 if let Some(ref author) = ch_author {
-                    let ch_has = ch
-                        .tags
-                        .iter()
-                        .any(|t| t.namespace == "circle" && t.name.eq_ignore_ascii_case(author));
+                    let ch_has = ch.tags.iter().any(|t| t.namespace == "circle");
                     if !ch_has {
                         let tag = db::create_tag(conn, &ch.media_type, &format!("circle:{author}"))?;
                         let inserted = conn
@@ -2969,5 +2980,45 @@ mod tests {
         let vols2 = db::get_collection_volumes(&conn, &paths, "col1").unwrap();
         let ids2: Vec<&str> = vols2.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids2, vec!["vg", "v10", "v6", "v1"]);
+    }
+
+    #[test]
+    fn test_multi_word_ascii_circle_and_dual_bracket_author() {
+        // #Big S Studio NTR狂热 -> circle 必须是 "Big S Studio"，不能被截成 "Big"
+        assert_eq!(
+            extract_hash_circle("#Big S Studio NTR狂热").as_deref(),
+            Some("Big S Studio")
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_exe_dir(tmp.path()).unwrap();
+        let conn = db::open_db(&paths.db_path).unwrap();
+        let lib = db::add_library(&conn, "Games", "game", None, None, "Games", "auto").unwrap();
+        let now = db::now_unix();
+        conn.execute(
+            "INSERT INTO items (id, library_id, media_type, title, rel_path, created_at, updated_at)
+             VALUES ('g_ntr', ?1, 'game', '#Big S Studio NTR狂热', '#Big S Studio NTR狂热', ?2, ?2)",
+            params![lib.id, now],
+        )
+        .unwrap();
+
+        let item = db::get_item(&conn, &paths, "g_ntr").unwrap();
+        let prop = analyze_title_cleanup(&item).unwrap();
+        assert_eq!(prop.proposed_circle_tag.as_deref(), Some("Big S Studio"));
+        assert_eq!(prop.proposed_title, "NTR狂热");
+
+        // 若条目已有任一 circle 标签，则不重复自动补第二个 circle
+        db::set_item_tags(&conn, "g_ntr", &["circle:Big S Studio".to_string()]).unwrap();
+        let item_tagged = db::get_item(&conn, &paths, "g_ntr").unwrap();
+        let prop_tagged = analyze_title_cleanup(&item_tagged).unwrap();
+        assert!(prop_tagged.proposed_circle_tag.is_none());
+
+        // 下划线括号标准化
+        assert_eq!(normalize_author_name("COMEX_(珍緑)"), "COMEX (珍緑)");
+
+        // 双括号作者合并为单一作者标签
+        let (title, author) = parse_comic_title_and_author("[立花オミナ][しまぱん] 異世界ハーレム物語 [中国翻訳]");
+        assert_eq!(author.as_deref(), Some("しまぱん (立花オミナ)"));
+        assert_eq!(title, "異世界ハーレム物語");
     }
 }

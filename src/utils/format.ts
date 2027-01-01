@@ -133,8 +133,8 @@ export const TAG_CATEGORIES: ReadonlyArray<{
   { key: 'tag', label: '标签', shortLabel: '标签', emptyHint: '暂无自定义标签' },
 ]
 
-export function getTagCategoriesForMedia(mediaType?: MediaType | 'settings') {
-  if (!mediaType || mediaType === 'game' || mediaType === 'settings') {
+export function getTagCategoriesForMedia(mediaType?: MediaType | 'settings' | 'stats') {
+  if (!mediaType || mediaType === 'game' || mediaType === 'settings' || mediaType === 'stats') {
     return TAG_CATEGORIES
   }
   return TAG_CATEGORIES.filter((c) => c.key !== 'series')

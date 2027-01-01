@@ -16,7 +16,18 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WindowEvent};
 
-fn serve_comic_page(state: &AppState, path: &str) -> Response<Vec<u8>> {
+fn allowed_origin(origin: Option<&str>) -> Option<&str> {
+    let raw = origin?.trim();
+    match raw {
+        "http://tauri.localhost"
+        | "https://tauri.localhost"
+        | "http://localhost:1420"
+        | "http://127.0.0.1:1420" => Some(raw),
+        _ => None,
+    }
+}
+
+fn serve_comic_page(state: &AppState, path: &str, origin: Option<&str>) -> Response<Vec<u8>> {
     let trimmed = path.trim_start_matches('/');
     let mut parts = trimmed.split('/');
     let Some(item_id) = parts.next().filter(|s| !s.is_empty()) else {
@@ -76,7 +87,7 @@ fn serve_comic_page(state: &AppState, path: &str) -> Response<Vec<u8>> {
                 );
             }
         }
-        cache.entries.get(item_id).cloned()
+        cache.get(item_id).cloned()
     };
 
     let Some(src) = cached_src else {
@@ -84,13 +95,18 @@ fn serve_comic_page(state: &AppState, path: &str) -> Response<Vec<u8>> {
     };
 
     match media::read_comic_page(&src, page_idx) {
-        Ok((bytes, mime)) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, mime)
-            .header(header::CACHE_CONTROL, "private, max-age=3600")
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .body(bytes)
-            .unwrap_or_else(|_| text_resp(StatusCode::INTERNAL_SERVER_ERROR, "response build error")),
+        Ok((bytes, mime)) => {
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::CACHE_CONTROL, "private, max-age=3600");
+            if let Some(allowed) = allowed_origin(origin) {
+                builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed);
+            }
+            builder
+                .body(bytes)
+                .unwrap_or_else(|_| text_resp(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
+        }
         Err(msg) => text_resp(StatusCode::NOT_FOUND, &msg),
     }
 }
@@ -192,7 +208,7 @@ pub fn run() {
     let paths = portable::AppPaths::resolve().expect("无法初始化便携路径");
 
     if std::env::args().any(|a| a == "--bootstrap") {
-        let _ = db::backup_db(&paths, 5);
+        let _ = db::backup_db(&paths, 7);
         let conn = db::open_db(&paths.db_path).expect("无法打开 SQLite 数据库");
         run_bootstrap_if_requested(&paths, &conn);
         return;
@@ -205,7 +221,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
-            let _ = db::backup_db(&paths, 5);
+            let _ = db::backup_db(&paths, 7);
             let conn = db::open_db(&paths.db_path).expect("无法打开 SQLite 数据库");
             app.manage(AppState {
                 paths,
@@ -213,6 +229,7 @@ pub fn run() {
                 comic_cache: Mutex::new(ComicCache::default()),
                 novel_cache: Mutex::new(NovelCache::default()),
             });
+            commands::reattach_running_games(app.handle().clone());
 
             let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 DriveShelf", true, None::<&str>)?;
@@ -264,7 +281,11 @@ pub fn run() {
         })
         .register_uri_scheme_protocol("comic", |ctx, request| {
             let state = ctx.app_handle().state::<AppState>();
-            serve_comic_page(&state, request.uri().path())
+            let origin = request
+                .headers()
+                .get(header::ORIGIN)
+                .and_then(|v| v.to_str().ok());
+            serve_comic_page(&state, request.uri().path(), origin)
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_env_info,
@@ -321,6 +342,12 @@ pub fn run() {
             commands::preview_title_cleanup,
             commands::apply_title_cleanup,
             commands::open_external_file,
+            commands::get_backup_info,
+            commands::create_manual_backup,
+            commands::open_backups_folder,
+            commands::list_missing_items,
+            commands::cleanup_missing_items,
+            commands::get_library_stats,
         ])
         .run(tauri::generate_context!())
         .expect("启动 DriveShelf 失败");

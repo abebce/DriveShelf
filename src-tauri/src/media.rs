@@ -7,7 +7,7 @@ use crate::scanner::nat_cmp;
 use image::imageops::FilterType;
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -63,9 +63,40 @@ pub enum CachedComicSource {
     MultiVolume(Vec<CachedVolume>),
 }
 
+const MAX_CACHED_COMICS: usize = 30;
+
 #[derive(Debug, Default)]
 pub struct ComicCache {
     pub entries: HashMap<String, CachedComicSource>,
+    pub order: VecDeque<String>,
+}
+
+impl ComicCache {
+    pub fn insert(&mut self, item_id: String, source: CachedComicSource) {
+        self.order.retain(|x| x != &item_id);
+        self.order.push_back(item_id.clone());
+        self.entries.insert(item_id, source);
+        while self.order.len() > MAX_CACHED_COMICS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            }
+        }
+    }
+
+    pub fn get(&mut self, item_id: &str) -> Option<&CachedComicSource> {
+        if self.entries.contains_key(item_id) {
+            self.order.retain(|x| x != item_id);
+            self.order.push_back(item_id.to_string());
+            self.entries.get(item_id)
+        } else {
+            None
+        }
+    }
+
+    pub fn remove(&mut self, item_id: &str) {
+        self.order.retain(|x| x != item_id);
+        self.entries.remove(item_id);
+    }
 }
 
 pub fn ext_in(path: &Path, exts: &[&str]) -> bool {
@@ -221,7 +252,7 @@ pub fn load_comic_manifest_with_order(
                 page_count: pages.len(),
             }]
         };
-        cache.entries.insert(
+        cache.insert(
             item_id.to_string(),
             CachedComicSource::Zip {
                 archive_path: abs_path.to_path_buf(),
@@ -279,9 +310,7 @@ pub fn load_comic_manifest_with_order(
         }]
     };
 
-    cache
-        .entries
-        .insert(item_id.to_string(), CachedComicSource::Folder(files));
+    cache.insert(item_id.to_string(), CachedComicSource::Folder(files));
 
     Ok(ComicManifest {
         item_id: item_id.to_string(),
@@ -374,7 +403,7 @@ pub fn load_comic_collection_manifest(
         }
     }
 
-    cache.entries.insert(
+    cache.insert(
         collection_id.to_string(),
         CachedComicSource::MultiVolume(cached_vols),
     );
@@ -1056,5 +1085,27 @@ mod tests {
             "S02 · 第 12 集"
         );
         assert_eq!(extract_episode_label("大明王朝 第8集.mp4", 7), "第 08 集");
+    }
+
+    #[test]
+    fn test_comic_cache_lru_eviction() {
+        let mut cache = ComicCache::default();
+        for i in 0..35 {
+            cache.insert(format!("c{i}"), CachedComicSource::Folder(Vec::new()));
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHED_COMICS);
+        assert_eq!(cache.order.len(), MAX_CACHED_COMICS);
+        assert!(!cache.entries.contains_key("c0"));
+        assert!(cache.entries.contains_key("c34"));
+
+        // 访问 c5 会刷新其新近度，再插入 1 本时淘汰的是 c6 而不是 c5
+        assert!(cache.get("c5").is_some());
+        cache.insert("c35".to_string(), CachedComicSource::Folder(Vec::new()));
+        assert!(cache.entries.contains_key("c5"));
+        assert!(!cache.entries.contains_key("c6"));
+
+        cache.remove("c5");
+        assert!(!cache.entries.contains_key("c5"));
+        assert!(!cache.order.contains(&"c5".to_string()));
     }
 }

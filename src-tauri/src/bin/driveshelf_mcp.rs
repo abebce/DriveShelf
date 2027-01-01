@@ -29,7 +29,7 @@ impl McpServer {
 
     fn ensure_backup_once(&mut self) {
         if !self.backed_up {
-            if let Err(e) = db::backup_db(&self.paths, 5) {
+            if let Err(e) = db::backup_snapshot(&self.paths, "mcp", 10) {
                 eprintln!("[driveshelf-mcp] backup warning: {e}");
             }
             self.backed_up = true;

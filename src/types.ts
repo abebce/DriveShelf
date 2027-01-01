@@ -340,3 +340,61 @@ export interface NovelProgress {
   scroll_ratio: number
   bookmarks?: NovelBookmark[]
 }
+
+export interface BackupInfo {
+  backups_dir: string
+  count: number
+  daily_count: number
+  snapshot_count: number
+  total_size: number
+  latest_name: string | null
+  latest_mtime: number | null
+}
+
+export interface MissingItemSummary {
+  id: string
+  media_type: MediaType
+  title: string
+  rel_path: string
+  is_collection: boolean
+  parent_id: string | null
+  file_size: number
+  updated_at: number
+}
+
+export interface MediaTypeStats {
+  media_type: MediaType
+  cards: number
+  child_volumes: number
+  total_size: number
+  play_time_sec: number
+  rated_count: number
+  tagged_count: number
+  cleared_count: number
+  missing_count: number
+}
+
+export interface NamedCount {
+  media_type: MediaType
+  name: string
+  count: number
+}
+
+export interface RatingBucket {
+  stars: number
+  count: number
+}
+
+export interface LibraryStats {
+  total_cards: number
+  total_size: number
+  total_play_time_sec: number
+  total_cleared: number
+  total_rated: number
+  total_tagged: number
+  total_missing: number
+  by_media: MediaTypeStats[]
+  rating_buckets: RatingBucket[]
+  top_circles: NamedCount[]
+  top_tags: NamedCount[]
+}

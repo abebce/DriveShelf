@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  BarChart3,
   BookOpen,
   BookText,
   Check,
@@ -8,6 +9,7 @@ import {
   ChevronDown,
   Clapperboard,
   Film,
+  FoldVertical,
   Gamepad2,
   GripVertical,
   HardDrive,
@@ -26,6 +28,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import AudioPlayerBar from './components/AudioPlayerBar.vue'
+import CircleShelfRow from './components/CircleShelfRow.vue'
 import ComicReader from './components/ComicReader.vue'
 import ComicTabBar from './components/ComicTabBar.vue'
 import ComicVolumeGroupModal from './components/ComicVolumeGroupModal.vue'
@@ -35,6 +38,7 @@ import MediaCard from './components/MediaCard.vue'
 import NovelReader from './components/NovelReader.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import StarRating from './components/StarRating.vue'
+import StatsPanel from './components/StatsPanel.vue'
 import TagSidebar from './components/TagSidebar.vue'
 import VideoEpisodesModal from './components/VideoEpisodesModal.vue'
 import {
@@ -170,20 +174,75 @@ const batchTagSuggestions = computed(() => {
 })
 
 const gridLayoutClass = computed(() => {
-  if (store.activeNav === 'settings') return 'ds-grid-portrait'
-  if (store.activeNav === 'game' || store.activeNav === 'audio') {
+  if (store.activeNav === 'settings' || store.activeNav === 'stats') return 'ds-grid-portrait'
+  if (store.activeNav === 'game' || store.activeNav === 'comic') {
+    return 'ds-unified-grid'
+  }
+  if (store.activeNav === 'audio') {
     return landscapeColumns.value === 5 ? 'ds-grid-cols-5' : 'ds-grid-cols-4'
   }
   return getCoverFrameSpec(store.activeNav).gridClass
 })
 
-const isComicAuthorGrouped = computed(
-  () => store.activeNav === 'comic' && store.sortBy === 'default',
+// Single ResizeObserver on <main> drives identical card width & column count for both default shelves and flat grid
+const mainEl = ref<HTMLElement | null>(null)
+const mainContentWidth = ref(1160)
+let mainResizeObserver: ResizeObserver | null = null
+
+const shelfGapPx = computed(() => {
+  if (store.activeNav === 'game' && landscapeColumns.value === 5) return 14
+  return 16
+})
+
+const shelfVisibleCols = computed(() => {
+  if (store.activeNav === 'game') {
+    return landscapeColumns.value === 5 ? 5 : 4
+  }
+  // 漫画：与原 portrait 网格观感一致，每列最小约 180px
+  const gap = 16
+  return Math.max(2, Math.floor((mainContentWidth.value + gap) / (180 + gap)))
+})
+
+const shelfCssVars = computed(() => ({
+  '--shelf-cols': String(shelfVisibleCols.value),
+  '--shelf-gap': `${shelfGapPx.value}px`,
+}))
+
+const FOLD_SINGLE_STORAGE_KEY = 'driveshelf_fold_single_circle'
+const foldSingleCircle = ref(localStorage.getItem(FOLD_SINGLE_STORAGE_KEY) === '1')
+
+function toggleFoldSingleCircle() {
+  foldSingleCircle.value = !foldSingleCircle.value
+  localStorage.setItem(FOLD_SINGLE_STORAGE_KEY, foldSingleCircle.value ? '1' : '0')
+}
+
+const isCircleRowGrouped = computed(
+  () => (store.activeNav === 'comic' || store.activeNav === 'game') && store.sortBy === 'default',
 )
 
-const comicAuthorGroups = computed(() =>
-  isComicAuthorGrouped.value ? groupItemsByCircle(store.items) : [],
+const circleShelfUnitLabel = computed(() => (store.activeNav === 'game' ? '款' : '部'))
+
+const circleAuthorGroups = computed(() =>
+  isCircleRowGrouped.value ? groupItemsByCircle(store.items) : [],
 )
+
+const multiItemCircleGroups = computed(() =>
+  foldSingleCircle.value
+    ? circleAuthorGroups.value.filter((g) => g.items.length >= 2)
+    : circleAuthorGroups.value,
+)
+
+const foldedSingleItems = computed(() => {
+  if (!foldSingleCircle.value) return []
+  return circleAuthorGroups.value
+    .filter((g) => g.items.length < 2)
+    .flatMap((g) => g.items)
+})
+
+const foldedSingleGroupCount = computed(() => {
+  if (!foldSingleCircle.value) return 0
+  return circleAuthorGroups.value.filter((g) => g.items.length < 2).length
+})
 
 function applyTheme(dark: boolean) {
   isDark.value = dark
@@ -195,7 +254,24 @@ onMounted(() => {
   const saved = localStorage.getItem('driveshelf_theme')
   applyTheme(saved !== 'light')
   store.init()
+  if (mainEl.value && typeof ResizeObserver !== 'undefined') {
+    const syncWidth = () => {
+      if (!mainEl.value) return
+      // p-5 = 20px left + 20px right
+      mainContentWidth.value = Math.max(320, mainEl.value.clientWidth - 40)
+    }
+    syncWidth()
+    mainResizeObserver = new ResizeObserver(syncWidth)
+    mainResizeObserver.observe(mainEl.value)
+  }
 })
+
+watch(
+  () => store.sortBy,
+  () => {
+    if (mainEl.value) mainEl.value.scrollTop = 0
+  },
+)
 
 watch(
   () => [
@@ -209,7 +285,7 @@ watch(
     store.untaggedOnly,
   ],
   () => {
-    if (store.activeNav !== 'settings') store.refreshAll()
+    if (store.activeNav !== 'settings' && store.activeNav !== 'stats') store.refreshAll()
   },
 )
 
@@ -480,6 +556,8 @@ function onNovelPointerUp() {
 }
 
 onBeforeUnmount(() => {
+  mainResizeObserver?.disconnect()
+  mainResizeObserver = null
   window.removeEventListener('pointermove', onNovelPointerMove)
   window.removeEventListener('pointerup', onNovelPointerUp)
   window.removeEventListener('pointercancel', onNovelPointerUp)
@@ -560,14 +638,14 @@ function videoEpisodeCountBadge(item: Item): string | null {
       <div class="flex-1 min-h-0 relative overflow-hidden">
         <div
           class="ds-tag-drawer absolute inset-0 border-t border-ds-hairline bg-ds-sidebar flex flex-col"
-          :class="{ 'ds-tag-drawer-open': store.activeNav !== 'settings' }"
-          :aria-hidden="store.activeNav === 'settings'"
+          :class="{ 'ds-tag-drawer-open': store.activeNav !== 'settings' && store.activeNav !== 'stats' }"
+          :aria-hidden="store.activeNav === 'settings' || store.activeNav === 'stats'"
         >
           <TagSidebar
             :grouped-tags="store.groupedTags"
             :all-tags="store.tags"
             :selected-filters="store.selectedTagFilters"
-            :media-type="store.activeNav === 'settings' ? undefined : store.activeNav"
+            :media-type="store.activeNav === 'settings' || store.activeNav === 'stats' ? undefined : store.activeNav"
             @toggle-filter="store.toggleTagFilter"
             @create-tag="store.createTag"
             @rename-tag="store.renameTag"
@@ -578,11 +656,25 @@ function videoEpisodeCountBadge(item: Item): string | null {
         </div>
       </div>
 
-      <!-- Footer: Settings + Theme Toggle -->
-      <div class="p-2.5 border-t border-ds-hairline flex items-center gap-1.5 shrink-0">
+      <!-- Footer: Stats + Settings + Theme Toggle -->
+      <div class="p-2.5 border-t border-ds-hairline flex items-center gap-1 shrink-0">
         <button
           type="button"
-          class="flex-1 flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition"
+          class="flex-1 flex items-center justify-center gap-1.5 px-2 py-2 rounded-lg text-[13px] font-medium transition"
+          :class="
+            store.activeNav === 'stats'
+              ? 'bg-[var(--accent-soft)] text-ds-accent'
+              : 'text-ds-secondary hover:bg-ds-hover hover:text-ds-primary'
+          "
+          title="查看资源库统计看板"
+          @click="store.switchNav('stats')"
+        >
+          <BarChart3 class="w-4 h-4 shrink-0" />
+          <span>统计</span>
+        </button>
+        <button
+          type="button"
+          class="flex-1 flex items-center justify-center gap-1.5 px-2 py-2 rounded-lg text-[13px] font-medium transition"
           :class="
             store.activeNav === 'settings'
               ? 'bg-[var(--accent-soft)] text-ds-accent'
@@ -590,12 +682,12 @@ function videoEpisodeCountBadge(item: Item): string | null {
           "
           @click="store.switchNav('settings')"
         >
-          <Settings class="w-4 h-4" />
+          <Settings class="w-4 h-4 shrink-0" />
           <span>设置</span>
         </button>
         <button
           type="button"
-          class="p-2 rounded-lg border border-ds-hairline text-ds-secondary hover:text-ds-primary hover:bg-ds-hover transition"
+          class="p-2 rounded-lg border border-ds-hairline text-ds-secondary hover:text-ds-primary hover:bg-ds-hover transition shrink-0"
           :title="isDark ? '切换为浅色主题' : '切换为炭黑暗夜主题'"
           @click="applyTheme(!isDark)"
         >
@@ -607,7 +699,14 @@ function videoEpisodeCountBadge(item: Item): string | null {
 
     <!-- Main Column -->
     <div class="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
-      <template v-if="store.activeNav === 'settings'">
+      <template v-if="store.activeNav === 'stats'">
+        <header class="h-14 px-6 border-b border-ds-hairline bg-ds-sidebar/50 flex items-center shrink-0">
+          <h1 class="text-sm font-semibold text-ds-primary">统计看板</h1>
+        </header>
+        <StatsPanel />
+      </template>
+
+      <template v-else-if="store.activeNav === 'settings'">
         <header class="h-14 px-6 border-b border-ds-hairline bg-ds-sidebar/50 flex items-center shrink-0">
           <h1 class="text-sm font-semibold text-ds-primary">设置与资源库</h1>
         </header>
@@ -649,12 +748,12 @@ function videoEpisodeCountBadge(item: Item): string | null {
               class="px-2.5 py-1.5 rounded-lg border border-ds-subtle bg-ds-surface text-xs text-ds-primary focus:outline-none focus:border-ds-accent"
             >
               <template v-if="store.activeNav === 'comic'">
-                <option value="default">默认排序（同作者聚拢）</option>
+                <option value="default">默认排序</option>
                 <option value="updated_desc">最近更新</option>
                 <option value="recent_open">最近打开</option>
               </template>
               <template v-else-if="store.activeNav === 'game'">
-                <option value="default">默认排序（同社团聚拢）</option>
+                <option value="default">默认排序</option>
                 <option value="updated_desc">最近更新</option>
                 <option value="rating_desc">评分优先</option>
                 <option value="recent_open">最近打开</option>
@@ -667,6 +766,27 @@ function videoEpisodeCountBadge(item: Item): string | null {
                 <option value="recent_open">最近打开</option>
               </template>
             </select>
+
+            <!-- Fold Single-Work Authors/Circles Toggle (Comic & Game Default Sort) -->
+            <button
+              v-if="isCircleRowGrouped"
+              type="button"
+              class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap transition"
+              :class="
+                foldSingleCircle
+                  ? 'bg-[var(--accent-soft)] text-ds-accent border-ds-accent/35'
+                  : 'border-ds-subtle text-ds-secondary hover:text-ds-primary hover:bg-ds-hover'
+              "
+              :title="
+                foldSingleCircle
+                  ? '点击恢复每个作者/社团独占一行'
+                  : '将只有 1 部作品的作者/社团收拢到下方普通网格'
+              "
+              @click="toggleFoldSingleCircle"
+            >
+              <FoldVertical class="w-3.5 h-3.5" />
+              <span class="hidden xl:inline">{{ store.activeNav === 'game' ? '折叠单作' : '折叠单本' }}</span>
+            </button>
 
             <!-- Batch Multi-Select Toggle -->
             <button
@@ -1028,7 +1148,7 @@ function videoEpisodeCountBadge(item: Item): string | null {
         <!-- Workspace: Content Grid/List (Zero shift when toggling Tag drawer!) -->
         <div class="flex-1 flex min-h-0 overflow-hidden">
           <div class="flex-1 flex flex-col min-w-0 overflow-hidden">
-            <main class="flex-1 overflow-y-auto p-5">
+            <main ref="mainEl" class="flex-1 overflow-y-auto p-5" :style="shelfCssVars">
               <!-- Empty State -->
               <div
                 v-if="store.items.length === 0"
@@ -1151,45 +1271,26 @@ function videoEpisodeCountBadge(item: Item): string | null {
                 </table>
               </div>
 
-              <!-- Comic Default Sort: Fixed Single Row per Author (circle tag) -->
-              <div
-                v-else-if="isComicAuthorGrouped"
-                class="flex flex-col gap-5"
-              >
-                <section
-                  v-for="group in comicAuthorGroups"
-                  :key="group.key"
-                  class="flex flex-col gap-2.5"
+              <!-- Comic & Game Default Sort: Fixed Single Row per Author / Circle -->
+              <Transition v-else name="ds-view-fade" mode="out-in">
+                <div
+                  v-if="isCircleRowGrouped"
+                  key="shelf-view"
+                  class="flex flex-col gap-3"
                 >
-                  <div class="flex items-center gap-2.5 min-w-0">
-                    <button
-                      v-if="group.filterTag"
-                      type="button"
-                      class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/18 text-xs font-semibold transition shrink-0 max-w-[320px]"
-                      :title="`点击仅筛选作者「${group.label}」`"
-                      @click="store.toggleTagFilter(group.filterTag)"
-                    >
-                      <span class="w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0" />
-                      <span class="truncate">{{ group.label }}</span>
-                    </button>
-                    <span
-                      v-else
-                      class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-ds-hairline bg-ds-inset text-ds-muted text-xs font-medium shrink-0"
-                    >
-                      {{ group.label }}
-                    </span>
-                    <span class="text-[11px] font-mono text-ds-muted shrink-0">
-                      {{ group.items.length }} 部
-                    </span>
-                    <span class="flex-1 h-px bg-ds-hairline/80 min-w-[16px]" />
-                  </div>
-
-                  <div class="flex flex-nowrap gap-4 overflow-x-auto pb-2 pt-0.5 ds-row-scroll">
+                  <CircleShelfRow
+                    v-for="group in multiItemCircleGroups"
+                    :key="group.key"
+                    :group="group"
+                    :unit-label="circleShelfUnitLabel"
+                    :visible-cols="shelfVisibleCols"
+                    @filter-tag="store.toggleTagFilter"
+                  >
                     <MediaCard
                       v-for="item in group.items"
                       :key="item.id"
                       :item="item"
-                      extra-class="w-[180px] shrink-0"
+                      extra-class="ds-shelf-card"
                       :is-dark="isDark"
                       :batch-mode="store.batchMode"
                       :batch-selected="batchSelectedSet.has(item.id)"
@@ -1210,37 +1311,81 @@ function videoEpisodeCountBadge(item: Item): string | null {
                       @cover-error="markCoverBroken"
                       @set-rating="(id, val) => store.setItemRating(id, val)"
                     />
-                  </div>
-                </section>
-              </div>
+                  </CircleShelfRow>
 
-              <!-- Grid Mode (Container-Adaptive + Aspect-Aware Covers + Zero Clutter) -->
-              <div v-else :class="gridLayoutClass">
-                <MediaCard
-                  v-for="item in store.items"
-                  :key="item.id"
-                  :item="item"
-                  :is-dark="isDark"
-                  :batch-mode="store.batchMode"
-                  :batch-selected="batchSelectedSet.has(item.id)"
-                  :is-selected="store.selectedItemId === item.id"
-                  :is-running="store.isGameRunning(item.id)"
-                  :is-comic-reading="openComicTabIds.has(item.id)"
-                  :cover-version="store.coverVersion"
-                  :cover-broken="brokenCoverIds.has(item.id)"
-                  :cover-contained="isCoverContained(item)"
-                  :show-backdrop="hasCoverBackdrop(item)"
-                  :progress-badge="itemProgressBadge(item)"
-                  :episode-badge="videoEpisodeCountBadge(item)"
-                  :novel-badge="novelFormatBadge(item)"
-                  @card-click="handleCardClick"
-                  @card-dbl-click="handleCardDblClick"
-                  @comic-cover-click="handleComicCoverClick"
-                  @cover-load="onCoverLoad"
-                  @cover-error="markCoverBroken"
-                  @set-rating="(id, val) => store.setItemRating(id, val)"
-                />
-              </div>
+                  <!-- Folded Single-Item Authors / Circles Section -->
+                  <section v-if="foldedSingleItems.length > 0" class="pt-2 space-y-2">
+                    <div class="flex items-center gap-2 px-0.5 text-xs text-ds-muted select-none">
+                      <span class="font-medium text-ds-secondary">
+                        {{ store.activeNav === 'game' ? '单作社团 / 未分组' : '单本作者 / 未分组' }}
+                      </span>
+                      <span class="font-mono text-[11px]">
+                        {{ foldedSingleItems.length }} {{ circleShelfUnitLabel }}
+                      </span>
+                      <span
+                        v-if="foldedSingleGroupCount > 1"
+                        class="text-[11px] opacity-75"
+                      >
+                        （共 {{ foldedSingleGroupCount }} 组已收拢）
+                      </span>
+                    </div>
+                    <div :class="gridLayoutClass">
+                      <MediaCard
+                        v-for="item in foldedSingleItems"
+                        :key="item.id"
+                        :item="item"
+                        :is-dark="isDark"
+                        :batch-mode="store.batchMode"
+                        :batch-selected="batchSelectedSet.has(item.id)"
+                        :is-selected="store.selectedItemId === item.id"
+                        :is-running="store.isGameRunning(item.id)"
+                        :is-comic-reading="openComicTabIds.has(item.id)"
+                        :cover-version="store.coverVersion"
+                        :cover-broken="brokenCoverIds.has(item.id)"
+                        :cover-contained="isCoverContained(item)"
+                        :show-backdrop="hasCoverBackdrop(item)"
+                        :progress-badge="itemProgressBadge(item)"
+                        :episode-badge="videoEpisodeCountBadge(item)"
+                        :novel-badge="novelFormatBadge(item)"
+                        @card-click="handleCardClick"
+                        @card-dbl-click="handleCardDblClick"
+                        @comic-cover-click="handleComicCoverClick"
+                        @cover-load="onCoverLoad"
+                        @cover-error="markCoverBroken"
+                        @set-rating="(id, val) => store.setItemRating(id, val)"
+                      />
+                    </div>
+                  </section>
+                </div>
+
+                <!-- Grid Mode (Container-Adaptive + Aspect-Aware Covers + Zero Clutter) -->
+                <div v-else :key="`grid-${store.activeNav}-${store.sortBy}`" :class="gridLayoutClass">
+                  <MediaCard
+                    v-for="item in store.items"
+                    :key="item.id"
+                    :item="item"
+                    :is-dark="isDark"
+                    :batch-mode="store.batchMode"
+                    :batch-selected="batchSelectedSet.has(item.id)"
+                    :is-selected="store.selectedItemId === item.id"
+                    :is-running="store.isGameRunning(item.id)"
+                    :is-comic-reading="openComicTabIds.has(item.id)"
+                    :cover-version="store.coverVersion"
+                    :cover-broken="brokenCoverIds.has(item.id)"
+                    :cover-contained="isCoverContained(item)"
+                    :show-backdrop="hasCoverBackdrop(item)"
+                    :progress-badge="itemProgressBadge(item)"
+                    :episode-badge="videoEpisodeCountBadge(item)"
+                    :novel-badge="novelFormatBadge(item)"
+                    @card-click="handleCardClick"
+                    @card-dbl-click="handleCardDblClick"
+                    @comic-cover-click="handleComicCoverClick"
+                    @cover-load="onCoverLoad"
+                    @cover-error="markCoverBroken"
+                    @set-rating="(id, val) => store.setItemRating(id, val)"
+                  />
+                </div>
+              </Transition>
             </main>
 
             <!-- Multi-Select Batch Tagging Action Bar (Sits cleanly above AudioPlayerBar) -->
